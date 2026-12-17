@@ -33,6 +33,7 @@ flow-cls = "flowvecfont.flow.cls.cli:main"
 flow-style-ref = "flowvecfont.flow.style_ref.cli:main"
 flow-ref = "flowvecfont.flow.ref.cli:main"
 flow-generate = "flowvecfont.generate:main"
+flow-str-lora = "flowvecfont.str_lora:main"
 
 [tool.ruff]
 exclude = ["third_party"]
