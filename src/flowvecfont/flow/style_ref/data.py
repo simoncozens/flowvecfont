@@ -19,6 +19,7 @@ from torchfont import transforms as T
 from torchfont.datasets import CodepointDataset
 
 from flowvecfont.common.data import DropCondition, build_patterns, split_indices
+from flowvecfont.common.dataset_constants import resolve_codepoints
 from flowvecfont.vae.data import get_transform as get_vae_transform
 
 TEST_SPLITS = ("sfsc", "ufsc")
@@ -250,6 +251,7 @@ class GoogleFontsDataModule(LightningDataModule):
         uncond_prob: float = 0.1,
         families: Sequence[str] | str | None = None,
         families_file: str | Path | None = None,
+        codepoints: str | Sequence[int] | None = None,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -259,7 +261,13 @@ class GoogleFontsDataModule(LightningDataModule):
         self.num_workers = num_workers
 
         patterns = build_patterns(families, families_file=families_file)
-        dataset = CodepointDataset(root=root, max_length=max_len, patterns=patterns)
+        resolved_codepoints = resolve_codepoints(codepoints)
+        dataset = CodepointDataset(
+            root=root,
+            codepoints=resolved_codepoints,
+            max_length=max_len,
+            patterns=patterns,
+        )
         self.font_classes = dataset.font_classes
         self.character_classes = dataset.character_classes
         self.num_fonts = len(self.font_classes)
