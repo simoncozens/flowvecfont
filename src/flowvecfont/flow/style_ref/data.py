@@ -24,6 +24,7 @@ from flowvecfont.vae.data import get_transform as get_vae_transform
 
 TEST_SPLITS = ("sfsc", "ufsc")
 
+type RefCodepointsFn = Callable[[int], Sequence[int]]
 type ReferenceSample = tuple[CodepointSample, tuple[CodepointSample, ...]]
 type ReferenceData = tuple[
     CodepointData[Outline], tuple[CodepointData[Outline] | None, ...]
@@ -133,6 +134,7 @@ class ReferenceDataset[T](Dataset[T]):
         *,
         num_references: int,
         style_indices: Tensor,
+        ref_codepoints_fn: RefCodepointsFn | None = None,
         transform: None = None,
     ) -> None: ...
 
@@ -143,6 +145,7 @@ class ReferenceDataset[T](Dataset[T]):
         *,
         num_references: int,
         style_indices: Tensor,
+        ref_codepoints_fn: RefCodepointsFn | None = None,
         transform: Callable[[ReferenceSample], U],
     ) -> None: ...
 
@@ -152,10 +155,12 @@ class ReferenceDataset[T](Dataset[T]):
         *,
         num_references: int,
         style_indices: Tensor,
+        ref_codepoints_fn: RefCodepointsFn | None = None,
         transform: Callable[[ReferenceSample], T] | None = None,
     ) -> None:
         self.dataset = dataset
         self.num_references = num_references
+        self.ref_codepoints_fn = ref_codepoints_fn
         style_indices = style_indices.sort().values
         font_targets = dataset.font_targets
         font_counts = torch.bincount(
@@ -165,6 +170,16 @@ class ReferenceDataset[T](Dataset[T]):
         self.font_candidates = [
             style_indices[start:end].tolist() for start, end in pairwise(font_offsets)
         ]
+
+        self.font_codepoint_map: list[dict[int, int]] | None = None
+        if ref_codepoints_fn is not None:
+            char_codepoints = [ord(ch) for ch in dataset.character_classes]
+            char_targets = dataset.character_targets.tolist()
+            self.font_codepoint_map = [
+                {char_codepoints[char_targets[idx]]: idx for idx in candidates}
+                for candidates in self.font_candidates
+            ]
+
         style_mask = torch.zeros(len(dataset), dtype=torch.bool)
         style_mask[style_indices] = True
         eligible = font_counts[font_targets] >= self.num_references + style_mask
@@ -174,27 +189,70 @@ class ReferenceDataset[T](Dataset[T]):
     def __len__(self) -> int:
         return len(self.indices)
 
-    def _choose_refs(self, candidates: Sequence[int], target: int) -> list[int]:
-        position = bisect_left(candidates, target)
-        contains_target = position < len(candidates) and candidates[position] == target
-        num_candidates = len(candidates) - contains_target
-        offsets: list[int] = []
-        while len(offsets) < self.num_references:
-            draws = torch.randint(
-                num_candidates, (self.num_references - len(offsets),)
-            ).tolist()
-            offsets.extend(offset for offset in draws if offset not in offsets)
-        return [
-            candidates[offset + (contains_target and offset >= position)]
-            for offset in offsets
-        ]
+    def _choose_random_refs(
+        self,
+        candidates: Sequence[int],
+        excluded: set[int],
+        count: int,
+    ) -> list[int]:
+        if count <= 0:
+            return []
+        if len(excluded) == 1:
+            target = next(iter(excluded))
+            position = bisect_left(candidates, target)
+            contains_target = (
+                position < len(candidates) and candidates[position] == target
+            )
+            num_candidates = len(candidates) - contains_target
+            offsets: list[int] = []
+            while len(offsets) < count:
+                draws = torch.randint(
+                    num_candidates, (count - len(offsets),)
+                ).tolist()
+                offsets.extend(offset for offset in draws if offset not in offsets)
+            return [
+                candidates[offset + (contains_target and offset >= position)]
+                for offset in offsets
+            ]
+
+        pool = [idx for idx in candidates if idx not in excluded]
+        perm = torch.randperm(len(pool))[:count].tolist()
+        return [pool[p] for p in perm]
+
+    def _choose_refs(
+        self,
+        font_idx: int,
+        target_index: int,
+        target_codepoint: int,
+    ) -> list[int]:
+        candidates = self.font_candidates[font_idx]
+        chosen: list[int] = []
+        if self.ref_codepoints_fn is not None and self.font_codepoint_map is not None:
+            cp_map = self.font_codepoint_map[font_idx]
+            for cp in self.ref_codepoints_fn(target_codepoint):
+                if len(chosen) >= self.num_references:
+                    break
+                candidate_idx = cp_map.get(int(cp))
+                if (
+                    candidate_idx is not None
+                    and candidate_idx != target_index
+                    and candidate_idx not in chosen
+                ):
+                    chosen.append(candidate_idx)
+
+        remaining = self.num_references - len(chosen)
+        if remaining > 0:
+            excluded = {target_index, *chosen}
+            chosen.extend(self._choose_random_refs(candidates, excluded, remaining))
+        return chosen
 
     def __getitem__(self, index: int) -> T:
         target_index = int(self.indices[index])
         target_sample = self.dataset[target_index]
-        font_idx = target_sample.font_idx
         font_ref_indices = self._choose_refs(
-            self.font_candidates[font_idx], target_index
+            target_sample.font_idx,
+            target_index,
+            target_sample.codepoint,
         )
         sample: ReferenceSample = (
             target_sample,
@@ -252,9 +310,10 @@ class GoogleFontsDataModule(LightningDataModule):
         families: Sequence[str] | str | None = None,
         families_file: str | Path | None = None,
         codepoints: str | Sequence[int] | None = None,
+        ref_codepoints_fn: Callable[[int], Sequence[int]] | None = None,
     ) -> None:
         super().__init__()
-        self.save_hyperparameters()
+        self.save_hyperparameters(ignore=["ref_codepoints_fn"])
 
         self.max_len = max_len
         self.batch_size = batch_size
@@ -284,12 +343,14 @@ class GoogleFontsDataModule(LightningDataModule):
             dataset,
             num_references=num_references,
             style_indices=splits["train"],
+            ref_codepoints_fn=ref_codepoints_fn,
             transform=ReferenceTransform("train", max_len, uncond_prob=uncond_prob),
         )
         eval_full = ReferenceDataset(
             dataset,
             num_references=num_references,
             style_indices=torch.cat((splits["train"], splits["ufsc"])),
+            ref_codepoints_fn=ref_codepoints_fn,
             transform=ReferenceTransform("eval", max_len),
         )
         train_indices = torch.nonzero(
