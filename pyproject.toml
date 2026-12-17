@@ -43,6 +43,7 @@ select = ["ALL"]
 ignore = ["COM812", "CPY001", "D", "EXE002", "N812", "PLR0913", "PLR0917", "PT"]
 
 [tool.ruff.lint.per-file-ignores]
+"**/data.py" = ["TC001", "TC002", "TC003"]
 "**/lit_module.py" = ["TC001", "TC002", "TC003"]
 
 [tool.ty.src]

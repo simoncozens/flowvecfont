@@ -1,7 +1,9 @@
 from bisect import bisect_left
+from collections.abc import Callable, Sequence
 from functools import partial
 from itertools import pairwise
-from typing import TYPE_CHECKING, Literal, cast, overload
+from pathlib import Path
+from typing import Literal, cast, overload
 
 import torch
 from lightning.pytorch import LightningDataModule
@@ -16,12 +18,8 @@ from torchfont import (
 from torchfont import transforms as T
 from torchfont.datasets import CodepointDataset
 
-from flowvecfont.common.data import PATTERNS, DropCondition, split_indices
+from flowvecfont.common.data import DropCondition, build_patterns, split_indices
 from flowvecfont.vae.data import get_transform as get_vae_transform
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
-
 
 TEST_SPLITS = ("sfsc", "ufsc")
 
@@ -250,6 +248,8 @@ class GoogleFontsDataModule(LightningDataModule):
         char_test_split: float = 0.05,
         seed: int = 37414078,
         uncond_prob: float = 0.1,
+        families: Sequence[str] | str | None = None,
+        families_file: str | Path | None = None,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -258,7 +258,8 @@ class GoogleFontsDataModule(LightningDataModule):
         self.batch_size = batch_size
         self.num_workers = num_workers
 
-        dataset = CodepointDataset(root=root, max_length=max_len, patterns=PATTERNS)
+        patterns = build_patterns(families, families_file=families_file)
+        dataset = CodepointDataset(root=root, max_length=max_len, patterns=patterns)
         self.font_classes = dataset.font_classes
         self.character_classes = dataset.character_classes
         self.num_fonts = len(self.font_classes)
