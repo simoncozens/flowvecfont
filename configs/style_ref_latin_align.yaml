@@ -1,0 +1,29 @@
+model:
+  vae_checkpoint: lightning_logs/flowvecfont-vae/model.ckpt
+  d_model: 768
+  nhead: 12
+  dim_feedforward: 3072
+  num_layers: 12
+  lr: 0.0001
+  compile_model: true
+  compile_mode: max-autotune
+  num_train_timesteps: 1000
+  align_loss_weight: 25.0
+  align_min_t: 0.75
+data:
+  root: third_party/google/fonts
+  max_len: 256
+  num_references: 4
+  batch_size: 64
+  num_workers: 4
+  val_split: 0.01
+  test_split: 0.01
+  font_test_split: 0.05
+  char_test_split: 0.05
+  seed: 37414078
+  uncond_prob: 0.1
+  codepoints: LATIN_BASIC
+  train_location: random_instance
+  eval_location: default
+  ref_codepoints_fn: flowvecfont.flow.style_ref.data.default_ref_codepoints
+  alignment_tol: 0.002

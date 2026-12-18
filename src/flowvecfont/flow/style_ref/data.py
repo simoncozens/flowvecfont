@@ -1,3 +1,5 @@
+import dataclasses
+import unicodedata
 from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from functools import partial
@@ -17,18 +19,146 @@ from torchfont import (
 )
 from torchfont import transforms as T
 from torchfont.datasets import CodepointDataset
+from torchfont.transforms import functional as tf
 
-from flowvecfont.common.data import DropCondition, build_patterns, split_indices
+from flowvecfont.common.alignment import (
+    DEFAULT_ALIGNMENT_TOL,
+    encode_alignment_groups,
+    extract_alignment_groups,
+    scaled_slant_deg,
+)
+from flowvecfont.common.data import (
+    DropCondition,
+    build_patterns,
+    split_indices,
+)
 from flowvecfont.common.dataset_constants import resolve_codepoints
-from flowvecfont.vae.data import get_transform as get_vae_transform
 
 TEST_SPLITS = ("sfsc", "ufsc")
 
+_CURRENCY_CODEPOINTS = frozenset(ord(c) for c in "₹$£€¥¢¤")
+_CURRENCY_REF_POOL = tuple(ord(c) for c in "REFP$£€2HOS")
+_UPPER_REF_POOL = tuple(ord(c) for c in "HORSEAN")
+_LOWER_REF_POOL = tuple(ord(c) for c in "noaeshr")
+_DIGIT_REF_POOL = tuple(ord(c) for c in "03851HO")
+_SYMBOL_REF_POOL = tuple(ord(c) for c in "HOnoS8")
+_DEFAULT_NUM_CURATED_REFS = 2
+
+
+def default_ref_codepoints(target_codepoint: int) -> list[int]:
+    """Return two structurally relevant, non-copyable style reference codepoints.
+
+    Draws two distinct codepoints (never the target itself) from a category
+    pool matching ``target_codepoint``; remaining reference slots are filled
+    randomly by :class:`ReferenceDataset`.
+    """
+    ch = chr(target_codepoint)
+    category = unicodedata.category(ch)
+    if target_codepoint in _CURRENCY_CODEPOINTS or category == "Sc":
+        pool = _CURRENCY_REF_POOL
+    elif category == "Lu":
+        pool = _UPPER_REF_POOL
+    elif category == "Ll":
+        pool = _LOWER_REF_POOL
+    elif category == "Nd":
+        pool = _DIGIT_REF_POOL
+    else:
+        pool = _SYMBOL_REF_POOL
+
+    candidates = [cp for cp in pool if cp != target_codepoint]
+    count = min(_DEFAULT_NUM_CURATED_REFS, len(candidates))
+    perm = torch.randperm(len(candidates))[:count].tolist()
+    return [candidates[i] for i in perm]
+
+type LocationMode = Literal["default", "random", "random_instance"]
 type RefCodepointsFn = Callable[[int], Sequence[int]]
 type ReferenceSample = tuple[CodepointSample, tuple[CodepointSample, ...]]
 type ReferenceData = tuple[
     CodepointData[Outline], tuple[CodepointData[Outline] | None, ...]
 ]
+type ReferenceBatch = tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]
+
+
+class AlignmentPreservingAffine(nn.Module):
+    """Apply shared random scale and translation while preserving X'/Y alignments.
+
+    Updates ``CodepointData.slant`` under anisotropic scaling so deslanted
+    italic coordinates ``x' = x - y * tan(theta)`` remain exact.
+    """
+
+    def __init__(
+        self,
+        *,
+        scale_x: tuple[float, float] = (0.85, 1.15),
+        scale_y: tuple[float, float] = (0.85, 1.15),
+        translate: tuple[float, float] = (0.05, 0.05),
+        p_scale: float = 0.5,
+        p_translate: float = 0.8,
+    ) -> None:
+        super().__init__()
+        self.scale_x = scale_x
+        self.scale_y = scale_y
+        self.translate = translate
+        self.p_scale = p_scale
+        self.p_translate = p_translate
+
+    def _sample_params(self) -> tuple[float, float, float, float]:
+        sx = 1.0
+        sy = 1.0
+        if torch.rand(()).item() < self.p_scale:
+            sx = (
+                self.scale_x[0]
+                + (self.scale_x[1] - self.scale_x[0]) * torch.rand(()).item()
+            )
+            sy = (
+                self.scale_y[0]
+                + (self.scale_y[1] - self.scale_y[0]) * torch.rand(()).item()
+            )
+        tx = 0.0
+        ty = 0.0
+        if torch.rand(()).item() < self.p_translate:
+            tx = (2.0 * torch.rand(()).item() - 1.0) * self.translate[0]
+            ty = (2.0 * torch.rand(()).item() - 1.0) * self.translate[1]
+        return sx, sy, tx, ty
+
+    @staticmethod
+    def _apply_one(
+        sample: CodepointData[Outline],
+        sx: float,
+        sy: float,
+        tx: float,
+        ty: float,
+    ) -> CodepointData[Outline]:
+        outline = sample.data
+        if sx != 1.0 or sy != 1.0:
+            outline = tf.scale(outline, (sx, sy))
+        if tx != 0.0 or ty != 0.0:
+            outline = tf.affine(
+                outline, angle=0.0, translate=(tx, ty), scale=1.0, shear=0.0
+            )
+        new_slant = (
+            scaled_slant_deg(sample.slant, sx, sy)
+            if (sx != 1.0 or sy != 1.0)
+            else sample.slant
+        )
+        return dataclasses.replace(sample, data=outline, slant=new_slant)
+
+    def forward(  # ty: ignore[invalid-mutable-override]
+        self,
+        target: CodepointData[Outline],
+        style_refs: tuple[CodepointData[Outline], ...] | None = None,
+    ) -> (
+        CodepointData[Outline]
+        | tuple[CodepointData[Outline], tuple[CodepointData[Outline], ...]]
+    ):
+        sx, sy, tx, ty = self._sample_params()
+        new_target = self._apply_one(target, sx, sy, tx, ty)
+        if style_refs is None:
+            return new_target
+        new_refs = tuple(
+            self._apply_one(ref, sx, sy, tx, ty) for ref in style_refs
+        )
+        return new_target, new_refs
 
 
 class ReferenceTransform(nn.Module):
@@ -37,93 +167,74 @@ class ReferenceTransform(nn.Module):
         mode: Literal["train", "eval"],
         max_len: int = 256,
         *,
+        location: LocationMode | None = None,
         uncond_prob: float = 0.1,
+        scale_x: tuple[float, float] = (0.85, 1.15),
+        scale_y: tuple[float, float] = (0.85, 1.15),
+        translate: tuple[float, float] = (0.05, 0.05),
     ) -> None:
         super().__init__()
         self.mode = mode
-        if mode == "eval":
-            self.load_glyph = T.LoadGlyph(location="default")
-            self.eval_transform = T.Compose(
-                [
-                    T.QuadToCubic(merge_curves=True),
-                    T.NormalizeWinding(),
-                    T.NormalizeSubpathStartPoints(),
-                    T.NormalizeSubpathOrder(),
-                    T.TruncateSubpaths(max_length=max_len),
-                ]
-            )
-            return
-
-        self.uncond_prob = uncond_prob
-        self.uncond_transform = T.Compose(
-            [get_vae_transform("train", max_len), DropCondition()]
+        resolved_location: LocationMode = (
+            location
+            if location is not None
+            else ("random_instance" if mode == "train" else "default")
         )
+        self.location = resolved_location
+        self.uncond_prob = uncond_prob
 
-        self.load_glyph = T.LoadGlyph(location="random")
-        self.quad_to_cubic = T.QuadToCubic(merge_curves=True)
-        self.subpath_dropout = T.RandomApply(T.RandomSubpathDropout(p=0.1), p=0.3)
-        self.style_augmentation = T.Compose(
+        self.load_glyph = T.LoadGlyph(location=resolved_location)
+        self.preprocess = T.Compose(
             [
-                T.RandomApply(
-                    T.RandomChoice(
-                        [
-                            T.Compose(
-                                [
-                                    T.RemoveOverlaps(),
-                                    T.QuadToCubic(merge_curves=False),
-                                ]
-                            ),
-                            T.Compose(
-                                [
-                                    T.RandomRemoveOverlaps(),
-                                    T.QuadToCubic(merge_curves=False),
-                                ]
-                            ),
-                        ]
-                    ),
-                    p=2 / 3,
-                ),
-                T.RandomApply(T.RandomScale(scale_x=(0.8, 1.2), scale_y=(0.8, 1.2))),
-                T.RandomApply(
-                    T.RandomAffine(degrees=10.0, translate=(0.05, 0.05), shear=10.0),
-                    p=0.8,
-                ),
-                T.RandomApply(T.ElasticTransform(alpha=0.08, sigma=0.12), p=0.3),
+                T.RemoveOverlaps(),
+                T.QuadToCubic(merge_curves=True),
             ]
         )
-        self.weak_augmentation = T.Compose(
+        self.normalize = T.Compose(
             [
-                T.RandomApply(T.RandomSplitSegments(split_probability=0.1), p=0.3),
-                T.RandomApply(T.GaussianNoise(sigma=0.001), p=0.3),
                 T.NormalizeWinding(),
                 T.NormalizeSubpathStartPoints(),
                 T.NormalizeSubpathOrder(),
-                T.RandomTruncateSubpaths(max_length=max_len),
+                T.TruncateSubpaths(max_length=max_len),
             ]
         )
+        self.alignment_preserving_affine = (
+            AlignmentPreservingAffine(
+                scale_x=scale_x, scale_y=scale_y, translate=translate
+            )
+            if mode == "train"
+            else None
+        )
+        self.drop_condition = DropCondition()
 
     def forward(self, sample: ReferenceSample) -> ReferenceData:  # ty: ignore[invalid-mutable-override]
         target, style_refs = sample
 
         if self.mode == "train" and torch.rand(()) < self.uncond_prob:
-            target = self.uncond_transform(target)
-            style_refs = tuple(None for _ in style_refs)
-            return target, style_refs
+            loaded_target = cast("CodepointData[Outline]", self.load_glyph(target))
+            loaded_target = cast(
+                "CodepointData[Outline]", self.preprocess(loaded_target)
+            )
+            if self.alignment_preserving_affine is not None:
+                loaded_target = cast(
+                    "CodepointData[Outline]",
+                    self.alignment_preserving_affine(loaded_target),
+                )
+            loaded_target = cast(
+                "CodepointData[Outline]", self.normalize(loaded_target)
+            )
+            loaded_target = self.drop_condition(loaded_target)
+            return loaded_target, tuple(None for _ in style_refs)
 
-        target, style_refs = self.load_glyph(target, style_refs)
-
-        if self.mode == "eval":
-            return self.eval_transform(target, style_refs)
-
-        target, style_refs = self.quad_to_cubic(target, style_refs)
-
-        style_refs = tuple(self.subpath_dropout(ref) for ref in style_refs)
-
-        target, style_refs = self.style_augmentation(target, style_refs)
-
-        target = self.weak_augmentation(target)
-        style_refs = tuple(self.weak_augmentation(ref) for ref in style_refs)
-        return target, style_refs
+        loaded_target, loaded_refs = self.load_glyph(target, style_refs)
+        loaded_target, loaded_refs = self.preprocess(loaded_target, loaded_refs)
+        if self.alignment_preserving_affine is not None:
+            loaded_target, loaded_refs = cast(
+                "tuple[CodepointData[Outline], tuple[CodepointData[Outline], ...]]",
+                self.alignment_preserving_affine(loaded_target, loaded_refs),
+            )
+        loaded_target, loaded_refs = self.normalize(loaded_target, loaded_refs)
+        return loaded_target, loaded_refs
 
 
 class ReferenceDataset[T](Dataset[T]):
@@ -264,8 +375,10 @@ class ReferenceDataset[T](Dataset[T]):
 
 
 def _collate_fn(
-    batch: Sequence[ReferenceData], max_len: int
-) -> tuple[Tensor, Tensor, Tensor]:
+    batch: Sequence[ReferenceData],
+    max_len: int,
+    alignment_tol: float,
+) -> ReferenceBatch:
     first = batch[0][0].data
     num_glyphs = 1 + len(batch[0][1])
     types = first.types.new_full(
@@ -277,6 +390,10 @@ def _collate_fn(
     char_ids = torch.tensor(
         [target.character_idx for target, _ in batch], dtype=torch.long
     )
+    x_group_ids = torch.zeros((len(batch), max_len), dtype=torch.long)
+    y_group_ids = torch.zeros((len(batch), max_len), dtype=torch.long)
+    tan_thetas = torch.zeros(len(batch), dtype=torch.float32)
+
     for row, (target, style_refs) in enumerate(batch):
         for role, sample in enumerate((target, *style_refs)):
             if sample is None:
@@ -284,13 +401,28 @@ def _collate_fn(
             end = min(sample.data.num_elements, max_len)
             types[row, role, :end] = sample.data.types[:end]
             coords[row, role, :end] = sample.data.coords[:end]
-    return types, coords, char_ids
+
+        if target.character_idx >= 0:
+            groups = extract_alignment_groups(
+                target.data,
+                slant_deg=target.slant,
+                tol=alignment_tol,
+                max_len=max_len,
+            )
+            xg, yg = encode_alignment_groups(groups, max_len)
+            x_group_ids[row] = xg
+            y_group_ids[row] = yg
+            tan_thetas[row] = groups.tan_theta
+
+    return types, coords, char_ids, x_group_ids, y_group_ids, tan_thetas
 
 
 def get_collate_fn(
     max_len: int = 256,
-) -> Callable[[Sequence[ReferenceData]], tuple[Tensor, Tensor, Tensor]]:
-    return partial(_collate_fn, max_len=max_len)
+    *,
+    alignment_tol: float = DEFAULT_ALIGNMENT_TOL,
+) -> Callable[[Sequence[ReferenceData]], ReferenceBatch]:
+    return partial(_collate_fn, max_len=max_len, alignment_tol=alignment_tol)
 
 
 class GoogleFontsDataModule(LightningDataModule):
@@ -310,7 +442,14 @@ class GoogleFontsDataModule(LightningDataModule):
         families: Sequence[str] | str | None = None,
         families_file: str | Path | None = None,
         codepoints: str | Sequence[int] | None = None,
-        ref_codepoints_fn: Callable[[int], Sequence[int]] | None = None,
+        train_location: Literal["default", "random", "random_instance"] = (
+            "random_instance"
+        ),
+        eval_location: Literal["default", "random", "random_instance"] = "default",
+        ref_codepoints_fn: Callable[[int], Sequence[int]] | None = (
+            default_ref_codepoints
+        ),
+        alignment_tol: float = DEFAULT_ALIGNMENT_TOL,
     ) -> None:
         super().__init__()
         self.save_hyperparameters(ignore=["ref_codepoints_fn"])
@@ -318,9 +457,11 @@ class GoogleFontsDataModule(LightningDataModule):
         self.max_len = max_len
         self.batch_size = batch_size
         self.num_workers = num_workers
+        self.alignment_tol = alignment_tol
 
         patterns = build_patterns(families, families_file=families_file)
         resolved_codepoints = resolve_codepoints(codepoints)
+
         dataset = CodepointDataset(
             root=root,
             codepoints=resolved_codepoints,
@@ -344,19 +485,34 @@ class GoogleFontsDataModule(LightningDataModule):
             num_references=num_references,
             style_indices=splits["train"],
             ref_codepoints_fn=ref_codepoints_fn,
-            transform=ReferenceTransform("train", max_len, uncond_prob=uncond_prob),
+            transform=ReferenceTransform(
+                "train",
+                max_len,
+                location=train_location,
+                uncond_prob=uncond_prob,
+            ),
         )
         eval_full = ReferenceDataset(
             dataset,
             num_references=num_references,
             style_indices=torch.cat((splits["train"], splits["ufsc"])),
             ref_codepoints_fn=ref_codepoints_fn,
-            transform=ReferenceTransform("eval", max_len),
+            transform=ReferenceTransform(
+                "eval",
+                max_len,
+                location=eval_location,
+            ),
         )
         train_indices = torch.nonzero(
             torch.isin(train_full.indices, splits["train"], assume_unique=True)
         ).flatten()
         self.train_dataset = Subset(train_full, train_indices.tolist())
+        val_indices = splits["val"]
+        val_indices = val_indices[
+            torch.isin(val_indices, eval_full.indices, assume_unique=True)
+        ]
+        val_positions = torch.searchsorted(eval_full.indices, val_indices)
+        self.val_dataset = Subset(eval_full, val_positions.tolist())
         self.test_datasets = {}
         for name in TEST_SPLITS:
             indices = splits[name]
@@ -370,6 +526,7 @@ class GoogleFontsDataModule(LightningDataModule):
             {
                 "dataset_len": len(dataset),
                 "train_len": len(self.train_dataset),
+                "val_len": len(self.val_dataset),
                 "test_len": {
                     name: len(dataset) for name, dataset in self.test_datasets.items()
                 },
@@ -389,11 +546,14 @@ class GoogleFontsDataModule(LightningDataModule):
             num_workers=self.num_workers,
             pin_memory=True,
             persistent_workers=self.num_workers > 0,
-            collate_fn=get_collate_fn(self.max_len),
+            collate_fn=get_collate_fn(self.max_len, alignment_tol=self.alignment_tol),
         )
 
     def train_dataloader(self) -> DataLoader:
         return self._dataloader(self.train_dataset, shuffle=True, drop_last=True)
+
+    def val_dataloader(self) -> DataLoader:
+        return self._dataloader(self.val_dataset, shuffle=False)
 
     def test_dataloader(self) -> list[DataLoader]:
         return [
