@@ -56,8 +56,16 @@ UCLC_ONLY: list[int] = [
     ord(x)
     for x in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789$₹"
 ]
+LATIN_BASIC: list[int] = [
+    ord(x)
+    for x in (
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "0123456789£$%&@₹¢¥?þß€ÆŒæœØø~#/*¤;"
+    )
+]
 
 CODEPOINT_SETS: dict[str, list[int]] = {
+    "LATIN_BASIC": LATIN_BASIC,
     "LATIN_CORE": LATIN_CORE,
     "LATIN_KERNEL": LATIN_KERNEL,
     "LGC_ALL": LGC_ALL,
@@ -85,6 +93,7 @@ def resolve_codepoints(
 __all__ = [
     "CAPS_ONLY",
     "CODEPOINT_SETS",
+    "LATIN_BASIC",
     "LATIN_CORE",
     "LATIN_KERNEL",
     "LGC_ALL",
