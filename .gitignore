@@ -1,4 +1,6 @@
 # Custom settings for this project
+outputs/
+paper/
 lightning_logs/
 
 # Byte-compiled / optimized / DLL files
