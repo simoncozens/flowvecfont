@@ -288,6 +288,7 @@ def _evaluate_step(
     step: int,
     num_inference_steps: int,
     guidance_scale: float,
+    cfg_min_sigma: float,
     seed: int,
     device: torch.device,
 ) -> list[_StepEvalResult]:
@@ -308,6 +309,7 @@ def _evaluate_step(
             char_ids,
             num_inference_steps=num_inference_steps,
             guidance_scale=guidance_scale,
+            cfg_min_sigma=cfg_min_sigma,
             generator=gen,
         )
     logits, pred_coords = model.vae.decoder(latents.float())
@@ -681,6 +683,7 @@ def _train_lora_loop(
     uncond_prob: float,
     use_posterior_mean: bool,
     guidance_scale: float,
+    cfg_min_sigma: float,
     num_inference_steps: int,
     seed: int,
 ) -> tuple[list[int], dict[int, list[_StepEvalResult]], list[dict[str, object]]]:
@@ -704,6 +707,7 @@ def _train_lora_loop(
                 step=step,
                 num_inference_steps=num_inference_steps,
                 guidance_scale=guidance_scale,
+                cfg_min_sigma=cfg_min_sigma,
                 seed=seed,
                 device=device,
             )
@@ -806,6 +810,7 @@ def run_str_lora(
     uncond_prob: float = 0.1,
     use_posterior_mean: bool = False,
     guidance_scale: float = DEFAULT_GUIDANCE_SCALE,
+    cfg_min_sigma: float = 0.0,
     num_inference_steps: int = DEFAULT_NUM_INFERENCE_STEPS,
     grad_checkpointing: bool = True,
     seed: int = DEFAULT_SEED,
@@ -898,6 +903,7 @@ def run_str_lora(
         uncond_prob=uncond_prob,
         use_posterior_mean=use_posterior_mean,
         guidance_scale=guidance_scale,
+        cfg_min_sigma=cfg_min_sigma,
         num_inference_steps=num_inference_steps,
         seed=seed,
     )
@@ -1015,6 +1021,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--guidance-scale", type=float, default=DEFAULT_GUIDANCE_SCALE)
     parser.add_argument(
+        "--cfg-min-sigma",
+        type=float,
+        default=0.0,
+        help=(
+            "Disable classifier-free guidance once noise level sigma drops "
+            "below this threshold in [0, 1] (e.g. 0.2 disables CFG on the "
+            "final 20%% low-noise steps)."
+        ),
+    )
+    parser.add_argument(
         "--num-inference-steps", type=int, default=DEFAULT_NUM_INFERENCE_STEPS
     )
     parser.add_argument(
@@ -1050,6 +1066,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         uncond_prob=args.uncond_prob,
         use_posterior_mean=args.use_posterior_mean,
         guidance_scale=args.guidance_scale,
+        cfg_min_sigma=args.cfg_min_sigma,
         num_inference_steps=args.num_inference_steps,
         grad_checkpointing=not args.no_grad_checkpointing,
         seed=args.seed,
