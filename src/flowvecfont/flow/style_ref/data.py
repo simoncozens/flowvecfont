@@ -70,7 +70,7 @@ def default_ref_codepoints(target_codepoint: int) -> list[int]:
     perm = torch.randperm(len(candidates))[:count].tolist()
     return [candidates[i] for i in perm]
 
-type LocationMode = Literal["default", "random", "random_instance"]
+type LocationMode = Literal["default", "random", "random_named_instance"]
 type RefCodepointsFn = Callable[[int], Sequence[int]]
 type ReferenceSample = tuple[CodepointSample, tuple[CodepointSample, ...]]
 type ReferenceData = tuple[
@@ -178,7 +178,7 @@ class ReferenceTransform(nn.Module):
         resolved_location: LocationMode = (
             location
             if location is not None
-            else ("random_instance" if mode == "train" else "default")
+            else ("random_named_instance" if mode == "train" else "default")
         )
         self.location = resolved_location
         self.uncond_prob = uncond_prob
@@ -442,10 +442,10 @@ class GoogleFontsDataModule(LightningDataModule):
         families: Sequence[str] | str | None = None,
         families_file: str | Path | None = None,
         codepoints: str | Sequence[int] | None = None,
-        train_location: Literal["default", "random", "random_instance"] = (
-            "random_instance"
+        train_location: Literal["default", "random", "random_named_instance"] = (
+            "random_named_instance"
         ),
-        eval_location: Literal["default", "random", "random_instance"] = "default",
+        eval_location: Literal["default", "random", "random_named_instance"] = "default",
         ref_codepoints_fn: Callable[[int], Sequence[int]] | None = (
             default_ref_codepoints
         ),

@@ -27,7 +27,7 @@ data:
   seed: 37414078
   uncond_prob: 0.1
   codepoints: LATIN_BASIC
-  train_location: random_instance
+  train_location: random_named_instance
   eval_location: default
   ref_codepoints_fn: flowvecfont.flow.style_ref.data.default_ref_codepoints
   alignment_tol: 0.002

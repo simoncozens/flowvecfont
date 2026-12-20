@@ -199,7 +199,7 @@ class TestDatasetFilteringAndStrData(unittest.TestCase):
                 self.assertNotIn(target_cp, refs)
                 self.assertTrue({chr(cp) for cp in refs}.issubset(expected_pool))
 
-    def test_random_instance_shared_across_target_and_refs(self) -> None:
+    def test_random_named_instance_shared_across_target_and_refs(self) -> None:
         if not (_FONTS_ROOT / "ofl/afacadflux").exists():
             self.skipTest("Google Fonts submodule not present")
         ds = CodepointDataset(
@@ -215,7 +215,7 @@ class TestDatasetFilteringAndStrData(unittest.TestCase):
         self.assertGreater(len(expected_instances), 1)
 
         tf = ReferenceTransform(
-            "eval", max_len=256, location="random_instance"
+            "eval", max_len=256, location="random_named_instance"
         )
         ref_ds = ReferenceDataset(
             ds,
@@ -239,7 +239,7 @@ class TestDatasetFilteringAndStrData(unittest.TestCase):
         )
         loaded = cast(
             "CodepointData[Outline]",
-            LoadGlyph(location="random_instance")(static_ds[0]),
+            LoadGlyph(location="random_named_instance")(static_ds[0]),
         )
         self.assertEqual(loaded.location, {})
 
