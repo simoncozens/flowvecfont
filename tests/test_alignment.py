@@ -233,15 +233,33 @@ class TestAlignmentGroupsAndLoss(unittest.TestCase):
         )
         self.assertAlmostEqual(float(loss_shifted.item()), 0.0, places=7)
 
-        # Analytical value check: perturb index 6 (middle arm top-right,
-        # in 2-point x-group [6, 7]) by +0.2 in x -> mean shifts by +0.1,
-        # sum of squared diffs = (+0.1)^2 + (-0.1)^2 = 0.02
+        # Analytical value check (per-point normalized SmoothL1, beta=0.02):
+        # _make_e_outline has 13 x-memberships + 13 y-memberships = 26 total.
+        # 1) Linear Huber regime: perturb index 6 (in 2-point x-group [6, 7])
+        #    by +0.2 in x -> residuals are ±0.1 (>= beta=0.02), so each point
+        #    contributes 0.1 - 0.02/2 = 0.09 -> mean = (2 * 0.09) / 26.
         perturbed = coords.clone()
         perturbed[0, 6, 4] += 0.2
         loss_p = alignment_loss(
-            perturbed, xg.unsqueeze(0), yg.unsqueeze(0), tan_t
+            perturbed, xg.unsqueeze(0), yg.unsqueeze(0), tan_t, huber_beta=0.02
         )
-        self.assertAlmostEqual(float(loss_p.item()), 0.02, places=6)
+        self.assertAlmostEqual(float(loss_p.item()), (2.0 * 0.09) / 26.0, places=6)
+
+        # 2) Quadratic Huber regime: perturb index 6 by +0.01 in x ->
+        #    residuals are ±0.005 (< beta=0.02), each contributes
+        #    0.5 * 0.005^2 / 0.02 = 0.000625 -> mean = (2 * 0.000625) / 26.
+        perturbed_small = coords.clone()
+        perturbed_small[0, 6, 4] += 0.01
+        loss_small = alignment_loss(
+            perturbed_small,
+            xg.unsqueeze(0),
+            yg.unsqueeze(0),
+            tan_t,
+            huber_beta=0.02,
+        )
+        self.assertAlmostEqual(
+            float(loss_small.item()), (2.0 * 0.000625) / 26.0, places=7
+        )
 
         # Moving a point along the italic slope preserves x' (only Y group changes)
         # Verify on a single 2-point x-only group:
@@ -259,6 +277,55 @@ class TestAlignmentGroupsAndLoss(unittest.TestCase):
             float(alignment_loss(c2, xg_only, yg_none, tan_t).item()),
             0.0,
             places=7,
+        )
+
+    def test_alignment_loss_point_norm_sigma_norm_and_zero_group_exclusion(
+        self,
+    ) -> None:
+        # 1) Point-count invariance: 1 group vs 4 identical groups have equal loss.
+        xg_1 = torch.tensor([[1, 1, 0, 0, 0, 0, 0, 0]], dtype=torch.long)
+        xg_4 = torch.tensor([[1, 1, 2, 2, 3, 3, 4, 4]], dtype=torch.long)
+        yg_0 = torch.zeros_like(xg_1)
+        coords = torch.zeros((1, 8, 6), dtype=torch.float32)
+        for g in range(4):
+            coords[0, 2 * g, 4] = 0.10
+            coords[0, 2 * g + 1, 4] = 0.12
+        tan_t = torch.zeros(1)
+        loss_1 = alignment_loss(coords, xg_1, yg_0, tan_t)
+        loss_4 = alignment_loss(coords, xg_4, yg_0, tan_t)
+        self.assertAlmostEqual(float(loss_1.item()), float(loss_4.item()), places=7)
+
+        # 2) Sigma normalization: doubling both residual and sigma preserves loss,
+        #    while sigma < sigma_floor clamps to sigma_floor.
+        c_small = coords.clone()
+        c_small[0, 1, 4] = 0.11  # delta = 0.01 at sigma = 0.10
+        c_large = coords.clone()
+        c_large[0, 1, 4] = 0.12  # delta = 0.02 at sigma = 0.20
+        l_s1 = alignment_loss(
+            c_small, xg_1, yg_0, tan_t, sigma=torch.tensor([0.10]), sigma_floor=0.05
+        )
+        l_s2 = alignment_loss(
+            c_large, xg_1, yg_0, tan_t, sigma=torch.tensor([0.20]), sigma_floor=0.05
+        )
+        self.assertAlmostEqual(float(l_s1.item()), float(l_s2.item()), places=7)
+
+        l_floor_a = alignment_loss(
+            c_small, xg_1, yg_0, tan_t, sigma=torch.tensor([0.01]), sigma_floor=0.05
+        )
+        l_floor_b = alignment_loss(
+            c_small, xg_1, yg_0, tan_t, sigma=torch.tensor([0.05]), sigma_floor=0.05
+        )
+        self.assertAlmostEqual(
+            float(l_floor_a.item()), float(l_floor_b.item()), places=7
+        )
+
+        # 3) Zero-group samples do not dilute the batch mean.
+        xg_batch = torch.cat([xg_1, torch.zeros_like(xg_1)], dim=0)
+        yg_batch = torch.zeros_like(xg_batch)
+        coords_batch = coords.expand(2, -1, -1).clone()
+        loss_batch = alignment_loss(coords_batch, xg_batch, yg_batch, torch.zeros(2))
+        self.assertAlmostEqual(
+            float(loss_batch.item()), float(loss_1.item()), places=7
         )
 
     def test_measure_alignment_gap_exact_shifted_and_perturbed(self) -> None:
@@ -375,6 +442,103 @@ class TestAlignmentGroupsAndLoss(unittest.TestCase):
         self.assertEqual(val_out_0["predicted_coords"].shape, (batch_size, max_len, 6))
         self.assertIsNone(val_out_1)
 
+    def test_type_match_gate_blocks_mismatched_and_matches_compiled_path(self) -> None:
+        max_len = 16
+        lit = StrLitFlow(
+            vae_checkpoint={
+                "d_model": 32,
+                "nhead": 2,
+                "dim_feedforward": 64,
+                "num_layers": 1,
+                "max_len": max_len,
+                "num_latent_tokens": 4,
+                "latent_dim": 8,
+            },
+            d_model=32,
+            nhead=2,
+            dim_feedforward=64,
+            num_layers=1,
+            num_references=2,
+            num_characters=10,
+            compile_model=False,
+            align_loss_weight=0.5,
+            align_min_t=0.80,
+        )
+        outline = _make_e_outline(slant_deg=0.0)
+        groups = extract_alignment_groups(outline, slant_deg=0.0, tol=1e-4)
+        xg, yg = encode_alignment_groups(groups, max_len)
+
+        batch_size = 2
+        target_types = torch.full(
+            (batch_size, max_len), ElementType.PAD.value, dtype=torch.long
+        )
+        target_types[:, : outline.num_elements] = outline.types
+        x_gids = xg.unsqueeze(0).expand(batch_size, -1).clone()
+        y_gids = yg.unsqueeze(0).expand(batch_size, -1).clone()
+        tan_t = torch.zeros(batch_size)
+        char_ids = torch.tensor([1, 2], dtype=torch.long)
+        sigma = torch.tensor([[[0.10]], [[0.15]]], dtype=torch.float32)
+        noisy = torch.zeros((batch_size, 4, 8), dtype=torch.float32)
+
+        # Stub decoder: linear coords from z0_hat, controllable logits
+        num_types = len(ElementType)
+        stub_logits = torch.zeros((batch_size, max_len, num_types))
+        for b in range(batch_size):
+            for i in range(max_len):
+                stub_logits[b, i, int(target_types[b, i])] = 10.0
+        # Corrupt sample 1 at aligned index 6 (LINE_TO -> CLOSE)
+        stub_logits[1, 6, :] = 0.0
+        stub_logits[1, 6, ElementType.CLOSE.value] = 10.0
+
+        class _StubDecoder(torch.nn.Module):
+            def __init__(self, logits_tensor: torch.Tensor) -> None:
+                super().__init__()
+                self.logits_tensor = logits_tensor
+
+            def forward(
+                self, z: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                bsz = z.size(0)
+                coords = torch.zeros(
+                    (bsz, max_len, 6), device=z.device, dtype=z.dtype
+                )
+                # Drive x-coord of index 6 from z[:, 0, 0] so grad flows cleanly
+                coords[:, 6, 4] = z[:, 0, 0]
+                return self.logits_tensor[:bsz].to(z.device), coords
+
+        lit.vae.decoder = _StubDecoder(stub_logits)  # type: ignore[assignment]
+
+        # Sample 0 passes type gate; sample 1 is gated out.
+        v_pred = torch.ones((batch_size, 4, 8), requires_grad=True)
+        loss_eager = lit._compute_alignment_loss(  # noqa: SLF001
+            noisy, sigma, v_pred, target_types, char_ids, x_gids, y_gids, tan_t
+        )
+        self.assertGreater(float(loss_eager.item()), 0.0)
+        grad = torch.autograd.grad(loss_eager, v_pred)[0]
+        self.assertGreater(float(grad[0].abs().sum().item()), 0.0)
+        self.assertEqual(float(grad[1].abs().sum().item()), 0.0)
+
+        # Compiled fixed-shape path must match eager path identically
+        lit.compile_model = True
+        loss_compiled = lit._compute_alignment_loss(  # noqa: SLF001
+            noisy, sigma, v_pred, target_types, char_ids, x_gids, y_gids, tan_t
+        )
+        self.assertAlmostEqual(
+            float(loss_eager.item()), float(loss_compiled.item()), places=7
+        )
+
+        # When ALL samples fail the type gate, loss is 0 and grad is 0
+        all_bad_logits = stub_logits.clone()
+        all_bad_logits[0, 6, :] = 0.0
+        all_bad_logits[0, 6, ElementType.CLOSE.value] = 10.0
+        lit.vae.decoder = _StubDecoder(all_bad_logits)  # type: ignore[assignment]
+        loss_none = lit._compute_alignment_loss(  # noqa: SLF001
+            noisy, sigma, v_pred, target_types, char_ids, x_gids, y_gids, tan_t
+        )
+        self.assertEqual(float(loss_none.item()), 0.0)
+        grad_none = torch.autograd.grad(loss_none, v_pred)[0]
+        self.assertEqual(float(grad_none.abs().sum().item()), 0.0)
+
     def test_sample_latents_cfg_min_sigma(self) -> None:
         torch.manual_seed(0)
         lit = StrLitFlow(
@@ -450,7 +614,11 @@ class TestAlignmentGroupsAndLoss(unittest.TestCase):
             def instantiate_classes(self) -> None:
                 m = self.config["fit"]["model"]
                 captured["align_loss_weight"] = m.align_loss_weight
+                captured["align_min_t"] = m.align_min_t
+                captured["align_huber_beta"] = m.align_huber_beta
+                captured["align_sigma_floor"] = m.align_sigma_floor
                 captured["d_model"] = m.d_model
+                captured["max_steps"] = self.config["fit"]["trainer"].max_steps
 
             def after_instantiate_classes(self) -> None:
                 return
@@ -460,6 +628,8 @@ class TestAlignmentGroupsAndLoss(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             ckpt_path = Path(tmp) / "fake.ckpt"
+            # Simulate an older 1M-step checkpoint saved before align_huber_beta /
+            # align_sigma_floor existed, with the old weight=25.0 and min_t=0.75.
             torch.save(
                 {
                     "hyper_parameters": {
@@ -478,7 +648,7 @@ class TestAlignmentGroupsAndLoss(unittest.TestCase):
                         "num_layers": 2,
                         "lr": 1e-4,
                         "num_train_timesteps": 1000,
-                        "align_loss_weight": 1.0,
+                        "align_loss_weight": 25.0,
                         "align_min_t": 0.75,
                         "num_references": 4,
                         "num_characters": 86,
@@ -492,6 +662,8 @@ class TestAlignmentGroupsAndLoss(unittest.TestCase):
                 auto_configure_optimizers=False,
                 args=[
                     "fit",
+                    "--trainer.max_steps",
+                    "2000000",
                     "--model.d_model",
                     "64",
                     "--model.nhead",
@@ -501,13 +673,23 @@ class TestAlignmentGroupsAndLoss(unittest.TestCase):
                     "--model.num_layers",
                     "2",
                     "--model.align_loss_weight",
-                    "25.0",
+                    "0.5",
+                    "--model.align_min_t",
+                    "0.80",
+                    "--model.align_huber_beta",
+                    "0.02",
+                    "--model.align_sigma_floor",
+                    "0.05",
                     "--ckpt_path",
                     str(ckpt_path),
                 ],
             )
-        self.assertEqual(captured["align_loss_weight"], 25.0)
+        self.assertEqual(captured["align_loss_weight"], 0.5)
+        self.assertEqual(captured["align_min_t"], 0.80)
+        self.assertEqual(captured["align_huber_beta"], 0.02)
+        self.assertEqual(captured["align_sigma_floor"], 0.05)
         self.assertEqual(captured["d_model"], 64)
+        self.assertEqual(captured["max_steps"], 2_000_000)
 
 
 if __name__ == "__main__":

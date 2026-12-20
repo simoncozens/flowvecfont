@@ -9,7 +9,11 @@ from lightning.pytorch import LightningModule
 from torch import Tensor
 from torch.optim import AdamW
 
-from flowvecfont.common.alignment import alignment_loss
+from flowvecfont.common.alignment import (
+    DEFAULT_ALIGN_HUBER_BETA,
+    DEFAULT_ALIGN_SIGMA_FLOOR,
+    alignment_loss,
+)
 from flowvecfont.common.evaluation import (
     _outlines,
     _prepare_evaluation,
@@ -36,8 +40,10 @@ class LitFlow(LightningModule):
         compile_model: bool = True,
         compile_mode: str = "max-autotune",
         num_train_timesteps: int = 1000,
-        align_loss_weight: float = 25.0,
-        align_min_t: float = 0.75,
+        align_loss_weight: float = 0.5,
+        align_min_t: float = 0.80,
+        align_huber_beta: float = DEFAULT_ALIGN_HUBER_BETA,
+        align_sigma_floor: float = DEFAULT_ALIGN_SIGMA_FLOOR,
     ) -> None:
         super().__init__()
         if vae_checkpoint is None:
@@ -48,6 +54,12 @@ class LitFlow(LightningModule):
             raise ValueError(msg)
         if align_loss_weight < 0.0:
             msg = f"align_loss_weight must be non-negative, got {align_loss_weight}"
+            raise ValueError(msg)
+        if align_huber_beta < 0.0:
+            msg = f"align_huber_beta must be non-negative, got {align_huber_beta}"
+            raise ValueError(msg)
+        if align_sigma_floor <= 0.0:
+            msg = f"align_sigma_floor must be positive, got {align_sigma_floor}"
             raise ValueError(msg)
         self.save_hyperparameters(ignore=["compile_model", "compile_mode"])
         if isinstance(vae_checkpoint, dict):
@@ -93,6 +105,8 @@ class LitFlow(LightningModule):
         self.num_train_timesteps = num_train_timesteps
         self.align_loss_weight = align_loss_weight
         self.align_min_t = align_min_t
+        self.align_huber_beta = align_huber_beta
+        self.align_sigma_floor = align_sigma_floor
 
         if self.compile_model:
             torch.compiler.config.force_cudagraph_gc = True
@@ -123,34 +137,53 @@ class LitFlow(LightningModule):
         noisy_data: Tensor,
         sigma: Tensor,
         predicted_velocity: Tensor,
+        target_types: Tensor,
         char_ids: Tensor,
         x_group_ids: Tensor,
         y_group_ids: Tensor,
         tan_thetas: Tensor,
     ) -> Tensor:
         max_sigma = 1.0 - self.align_min_t
-        align_mask = (sigma.flatten() <= max_sigma) & (char_ids >= 0)
+        sigma_flat = sigma.flatten()
+        align_mask = (sigma_flat <= max_sigma) & (char_ids >= 0)
         if not align_mask.any():
             return predicted_velocity.new_zeros((), dtype=torch.float32)
 
         z0_hat = noisy_data - sigma.to(noisy_data.dtype) * predicted_velocity
         if self.compile_model:
-            _, decoded_coords = self.vae.decoder(z0_hat)
+            decoded_logits, decoded_coords = self.vae.decoder(z0_hat)
+            with torch.no_grad():
+                pred_types = decoded_logits.argmax(dim=-1)
+                aligned_pos = (x_group_ids > 0) | (y_group_ids > 0)
+                type_ok = ((pred_types == target_types) | ~aligned_pos).all(dim=1)
             return alignment_loss(
                 decoded_coords,
                 x_group_ids,
                 y_group_ids,
                 tan_thetas,
-                sample_mask=align_mask,
+                sigma=sigma_flat,
+                sample_mask=align_mask & type_ok,
+                huber_beta=self.align_huber_beta,
+                sigma_floor=self.align_sigma_floor,
             )
 
         active = align_mask.nonzero().flatten()
-        _, decoded_coords = self.vae.decoder(z0_hat[active])
+        decoded_logits, decoded_coords = self.vae.decoder(z0_hat[active])
+        active_xg = x_group_ids[active]
+        active_yg = y_group_ids[active]
+        with torch.no_grad():
+            pred_types = decoded_logits.argmax(dim=-1)
+            aligned_pos = (active_xg > 0) | (active_yg > 0)
+            type_ok = ((pred_types == target_types[active]) | ~aligned_pos).all(dim=1)
         return alignment_loss(
             decoded_coords,
-            x_group_ids[active],
-            y_group_ids[active],
+            active_xg,
+            active_yg,
             tan_thetas[active],
+            sigma=sigma_flat[active],
+            sample_mask=type_ok,
+            huber_beta=self.align_huber_beta,
+            sigma_floor=self.align_sigma_floor,
         )
 
     def _shared_step(
@@ -184,6 +217,7 @@ class LitFlow(LightningModule):
                 noisy_data,
                 sigma,
                 predicted_velocity,
+                types[:, 0],
                 char_ids,
                 x_group_ids,
                 y_group_ids,

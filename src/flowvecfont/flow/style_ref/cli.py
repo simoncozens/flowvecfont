@@ -14,7 +14,13 @@ from flowvecfont.common.visualization import Visualization
 from flowvecfont.flow.style_ref.data import TEST_SPLITS, GoogleFontsDataModule
 from flowvecfont.flow.style_ref.lit_module import LitFlow
 
-_FIT_RESUME_OVERRIDE_KEYS = ("align_loss_weight", "align_min_t", "lr")
+_FIT_RESUME_OVERRIDE_KEYS = (
+    "align_loss_weight",
+    "align_min_t",
+    "align_huber_beta",
+    "align_sigma_floor",
+    "lr",
+)
 
 
 class FlowCLI(LightningCLI):

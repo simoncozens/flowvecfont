@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
+from torch.nn import functional as F
 from torchfont import ElementType
 
 if TYPE_CHECKING:
@@ -24,6 +25,15 @@ _ON_CURVE_TYPES = frozenset(
 # rounded post.italicAngle on slanted italic stems while staying well below
 # real stem/bar spacing.
 DEFAULT_ALIGNMENT_TOL = 2e-3
+
+# SmoothL1 (Huber) transition point in sigma-normalized EM units (when sigma is
+# supplied) or raw EM units (when sigma is omitted). Keeps small alignment errors
+# quadratic while bounding outlier/decorative glyph gradients linearly.
+DEFAULT_ALIGN_HUBER_BETA = 0.02
+
+# Lower clamp on sigma when normalizing residuals by sigma, preventing tiny
+# sigma -> 0 from amplifying frozen-VAE round-trip / posterior noise.
+DEFAULT_ALIGN_SIGMA_FLOOR = 0.05
 
 
 @dataclass(frozen=True)
@@ -162,11 +172,17 @@ def encode_alignment_groups(
     return x_group_ids, y_group_ids
 
 
-def _group_variance_per_sample(values: Tensor, group_ids: Tensor) -> Tensor:
+def _group_residual_loss_and_count(
+    values: Tensor,
+    group_ids: Tensor,
+    *,
+    scale: Tensor | float,
+    huber_beta: float,
+) -> tuple[Tensor, Tensor]:
     batch_size = values.size(0)
     max_g = int(group_ids.max().item())
     if max_g == 0:
-        return values.new_zeros(batch_size)
+        return values.new_zeros(batch_size), values.new_zeros(batch_size)
 
     valid = (group_ids > 0).to(values.dtype)
     counts = values.new_zeros((batch_size, max_g + 1))
@@ -176,8 +192,20 @@ def _group_variance_per_sample(values: Tensor, group_ids: Tensor) -> Tensor:
 
     means = sums / counts.clamp_min(1.0)
     group_means = means.gather(1, group_ids)
-    sq_diff = (values - group_means).square() * valid
-    return sq_diff.sum(dim=1)
+    residuals = (values - group_means) / scale
+    if huber_beta > 0.0:
+        point_loss = (
+            F.smooth_l1_loss(
+                residuals,
+                torch.zeros_like(residuals),
+                reduction="none",
+                beta=huber_beta,
+            )
+            * valid
+        )
+    else:
+        point_loss = residuals.abs() * valid
+    return point_loss.sum(dim=1), valid.sum(dim=1)
 
 
 def alignment_loss(
@@ -186,13 +214,21 @@ def alignment_loss(
     y_group_ids: Tensor,
     tan_thetas: Tensor,
     *,
+    sigma: Tensor | None = None,
     sample_mask: Tensor | None = None,
+    huber_beta: float = DEFAULT_ALIGN_HUBER_BETA,
+    sigma_floor: float = DEFAULT_ALIGN_SIGMA_FLOOR,
 ) -> Tensor:
-    """Compute per-glyph group-variance alignment loss on deslanted X' and Y coords.
+    """Compute per-point normalized Huber alignment loss on deslanted X' and Y coords.
 
-    For each alignment group ``G`` of on-curve points, sums
-    ``(pred_i - mean(pred_G))^2`` across ``i in G`` for both ``x' = x - y * tan(theta)``
-    and ``y``, then averages across active samples in the batch.
+    For each alignment group ``G`` of on-curve points, computes the group-centered
+    residual ``r_i = pred_i - mean(pred_G)`` on both ``x' = x - y * tan(theta)``
+    and ``y``. When ``sigma`` is provided, residuals are normalized by
+    ``max(sigma, sigma_floor)`` so gradients w.r.t. flow velocity stay uniform
+    across low noise levels instead of vanishing as ``sigma^2``. Applies
+    SmoothL1 (``huber_beta``; pure L1 if ``0``), averages across each glyph's
+    aligned point memberships (preventing high-point-count decorative glyphs from
+    dominating), and averages across active samples with at least one group.
     """
     coords_f = pred_coords.float()
     x = coords_f[:, :, 4]
@@ -200,15 +236,33 @@ def alignment_loss(
     tan_t = tan_thetas.to(device=coords_f.device, dtype=coords_f.dtype).unsqueeze(1)
     x_prime = x - y * tan_t
 
-    per_sample = _group_variance_per_sample(
-        x_prime, x_group_ids
-    ) + _group_variance_per_sample(y, y_group_ids)
+    scale: Tensor | float
+    if sigma is not None:
+        scale = (
+            sigma.reshape(coords_f.size(0), 1)
+            .to(device=coords_f.device, dtype=coords_f.dtype)
+            .clamp_min(sigma_floor)
+        )
+    else:
+        scale = 1.0
+
+    loss_x, count_x = _group_residual_loss_and_count(
+        x_prime, x_group_ids, scale=scale, huber_beta=huber_beta
+    )
+    loss_y, count_y = _group_residual_loss_and_count(
+        y, y_group_ids, scale=scale, huber_beta=huber_beta
+    )
+    total_counts = count_x + count_y
+    per_sample = (loss_x + loss_y) / total_counts.clamp_min(1.0)
+    has_groups = total_counts > 0
 
     if sample_mask is not None:
-        mask_f = sample_mask.to(device=per_sample.device, dtype=per_sample.dtype)
-        denom = mask_f.sum().clamp_min(1.0)
-        return (per_sample * mask_f).sum() / denom
-    return per_sample.mean()
+        active = sample_mask.to(device=per_sample.device, dtype=torch.bool) & has_groups
+    else:
+        active = has_groups
+    mask_f = active.to(dtype=per_sample.dtype)
+    denom = mask_f.sum().clamp_min(1.0)
+    return (per_sample * mask_f).sum() / denom
 
 
 def measure_alignment_gap(
@@ -285,6 +339,8 @@ def measure_alignment_gap(
 
 __all__ = [
     "DEFAULT_ALIGNMENT_TOL",
+    "DEFAULT_ALIGN_HUBER_BETA",
+    "DEFAULT_ALIGN_SIGMA_FLOOR",
     "AlignmentGapStats",
     "AlignmentGroups",
     "alignment_loss",

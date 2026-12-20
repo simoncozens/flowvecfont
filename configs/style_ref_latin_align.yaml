@@ -1,3 +1,5 @@
+trainer:
+  max_steps: 2000000
 model:
   vae_checkpoint: lightning_logs/flowvecfont-vae/model.ckpt
   d_model: 768
@@ -8,8 +10,10 @@ model:
   compile_model: true
   compile_mode: max-autotune
   num_train_timesteps: 1000
-  align_loss_weight: 25.0
-  align_min_t: 0.75
+  align_loss_weight: 0.5
+  align_min_t: 0.80
+  align_huber_beta: 0.02
+  align_sigma_floor: 0.05
 data:
   root: third_party/google/fonts
   max_len: 256
