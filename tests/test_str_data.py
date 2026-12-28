@@ -153,19 +153,30 @@ class TestDatasetFilteringAndStrData(unittest.TestCase):
             style_indices=all_indices,
             ref_codepoints_fn=ref_fn,
         )
-        # Check a sample whose target is 'A' (neither H nor O)
-        found_a = False
+        # Check a sample whose target is 'A' (neither H nor O):
+        # preferred refs must be present and shuffled across slots over repeated draws
+        target_a_idx: int | None = None
         for i in range(len(ref_ds)):
             target, refs = ref_ds[i]
             if target.codepoint == ord("A"):
+                target_a_idx = i
                 ref_cps = [r.codepoint for r in refs]
                 self.assertEqual(len(ref_cps), 4)
                 self.assertEqual(len(set(ref_cps)), 4)
                 self.assertNotIn(ord("A"), ref_cps)
-                self.assertEqual(ref_cps[:2], [ord("H"), ord("O")])
-                found_a = True
+                self.assertIn(ord("H"), ref_cps)
+                self.assertIn(ord("O"), ref_cps)
                 break
-        self.assertTrue(found_a)
+        self.assertIsNotNone(target_a_idx)
+        assert target_a_idx is not None  # noqa: S101
+        h_slots: set[int] = set()
+        for _ in range(40):
+            _, refs = ref_ds[target_a_idx]
+            ref_cps = [r.codepoint for r in refs]
+            self.assertIn(ord("H"), ref_cps)
+            self.assertIn(ord("O"), ref_cps)
+            h_slots.add(ref_cps.index(ord("H")))
+        self.assertGreater(len(h_slots), 1)
 
         # Returning empty list falls back cleanly to 4 distinct random refs != target
         empty_ref_ds = ReferenceDataset(
@@ -198,6 +209,14 @@ class TestDatasetFilteringAndStrData(unittest.TestCase):
                 self.assertEqual(len(set(refs)), 2)
                 self.assertNotIn(target_cp, refs)
                 self.assertTrue({chr(cp) for cp in refs}.issubset(expected_pool))
+
+        # Explicit generator is deterministic and count=None returns full pool
+        g1 = torch.Generator().manual_seed(1234)
+        g2 = torch.Generator().manual_seed(1234)
+        full_1 = default_ref_codepoints(ord("a"), count=None, generator=g1)
+        full_2 = default_ref_codepoints(ord("a"), count=None, generator=g2)
+        self.assertEqual(full_1, full_2)
+        self.assertEqual({chr(cp) for cp in full_1}, set("noeshr"))
 
     def test_random_named_instance_shared_across_target_and_refs(self) -> None:
         if not (_FONTS_ROOT / "ofl/afacadflux").exists():

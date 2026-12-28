@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import csv
 import logging
 import math
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
+import yaml
 from fontTools.pens.pointPen import AbstractPointPen, SegmentToPointPen
 from fontTools.ttLib import TTFont
 from fontTools.ufoLib.glifLib import writeGlyphToString
@@ -19,9 +21,14 @@ from torch.utils.data import DataLoader, Dataset
 from torchfont import CodepointData, ElementType, Outline
 from torchfont.datasets import CodepointDataset
 
-from flowvecfont.common.data import PATTERNS, split_indices
+from flowvecfont.common.data import build_patterns, split_indices
+from flowvecfont.common.dataset_constants import resolve_codepoints
 from flowvecfont.common.evaluation import _outlines, _sample_outline, chamfer_distance
 from flowvecfont.flow.cls.lit_module import LitFlow as ClsLitFlow
+from flowvecfont.flow.style_ref.data import (
+    _DEFAULT_NUM_CURATED_REFS,
+    default_ref_codepoints,
+)
 from flowvecfont.flow.style_ref.lit_module import LitFlow as StrLitFlow
 from flowvecfont.vae.data import get_transform as get_vae_transform
 
@@ -407,18 +414,128 @@ def compute_chamfer(prediction: Outline, target: Outline) -> float | None:
     return float(dist.item())
 
 
-def detect_checkpoint_mode(checkpoint_path: Path) -> tuple[Mode, dict[str, Any]]:
+def _load_checkpoint_hparams(
+    checkpoint_path: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    hparams = cast("dict[str, Any]", ckpt.get("hyper_parameters", {}))
+    model_hparams = cast("dict[str, Any]", ckpt.get("hyper_parameters", {}))
+    datamodule_hparams = cast(
+        "dict[str, Any]", ckpt.get("datamodule_hyper_parameters", {})
+    )
+    return model_hparams, datamodule_hparams
+
+
+def _detect_mode_from_hparams(
+    hparams: dict[str, Any], checkpoint_path: Path
+) -> Mode:
     if "num_fonts" in hparams and "num_characters" in hparams:
-        return "cls", hparams
+        return "cls"
     if "num_references" in hparams and "num_characters" in hparams:
-        return "str", hparams
+        return "str"
     msg = (
         f"Checkpoint {checkpoint_path} does not look like a CLS or STR FlowVecFont "
         f"checkpoint (hyper_parameters keys: {sorted(hparams)})"
     )
     raise ValueError(msg)
+
+
+def detect_checkpoint_mode(checkpoint_path: Path) -> tuple[Mode, dict[str, Any]]:
+    hparams, _ = _load_checkpoint_hparams(checkpoint_path)
+    return _detect_mode_from_hparams(hparams, checkpoint_path), hparams
+
+
+def _resolve_hparams_path(
+    checkpoint_path: Path, hparams_path: Path | None
+) -> Path | None:
+    if hparams_path is not None:
+        resolved = (
+            hparams_path / "hparams.yaml" if hparams_path.is_dir() else hparams_path
+        )
+        if not resolved.is_file():
+            msg = f"Hyperparameters file not found: {hparams_path}"
+            raise FileNotFoundError(msg)
+        return resolved
+    # Lightning writes hparams.yaml next to the version directory's checkpoints/.
+    for candidate in (
+        checkpoint_path.parent.parent / "hparams.yaml",
+        checkpoint_path.parent / "hparams.yaml",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _load_hparams_file(hparams_path: Path) -> dict[str, Any]:
+    with hparams_path.open(encoding="utf-8") as handle:
+        payload = yaml.safe_load(handle)
+    if not isinstance(payload, dict):
+        msg = f"Hyperparameters file {hparams_path} must contain a YAML mapping"
+        raise TypeError(msg)
+    return cast("dict[str, Any]", payload)
+
+
+def _resolve_dataset_hparams(
+    checkpoint_path: Path,
+    datamodule_hparams: dict[str, Any],
+    hparams_path: Path | None,
+) -> dict[str, Any]:
+    resolved = _resolve_hparams_path(checkpoint_path, hparams_path)
+    if resolved is not None:
+        LOGGER.info("Loading hyperparameters from %s...", resolved)
+        file_hparams = _load_hparams_file(resolved)
+    else:
+        LOGGER.info(
+            "No hparams.yaml found next to checkpoint %s; "
+            "using checkpoint hyper_parameters",
+            checkpoint_path,
+        )
+        file_hparams = {}
+    return {**datamodule_hparams, **file_hparams}
+
+
+def _prepare_generation_dataset(
+    *,
+    checkpoint_path: Path,
+    model_hparams: dict[str, Any],
+    datamodule_hparams: dict[str, Any],
+    hparams_path: Path | None,
+    fonts_root: Path,
+) -> tuple[CodepointDataset, int, int]:
+    dataset_hparams = _resolve_dataset_hparams(
+        checkpoint_path, datamodule_hparams, hparams_path
+    )
+    vae_hparams = cast("dict[str, int]", model_hparams["vae_checkpoint"])
+    if isinstance(vae_hparams, str) and vae_hparams.lstrip().startswith("{"):
+        parsed = ast.literal_eval(vae_hparams)
+        if isinstance(parsed, dict):
+            vae_hparams = parsed
+    max_len = int(
+        vae_hparams.get("max_len", dataset_hparams.get("max_len", DEFAULT_MAX_LEN))
+    )
+    num_references = int(
+        model_hparams.get(
+            "num_references", dataset_hparams.get("num_references", 0)
+        )
+    )
+
+    codepoints = dataset_hparams.get("codepoints")
+    patterns = build_patterns(
+        dataset_hparams.get("families"),
+        families_file=dataset_hparams.get("families_file"),
+    )
+    LOGGER.info(
+        "Loading CodepointDataset from %s (max_len=%d, codepoints=%s)...",
+        fonts_root,
+        max_len,
+        codepoints,
+    )
+    dataset = CodepointDataset(
+        root=str(fonts_root),
+        codepoints=resolve_codepoints(codepoints),
+        max_length=max_len,
+        patterns=patterns,
+    )
+    return dataset, max_len, num_references
 
 
 def _passes_filter(
@@ -444,6 +561,44 @@ def _group_indices_by_font(font_targets: Tensor, num_fonts: int) -> list[list[in
         grouped.append(order[offset : offset + count].tolist())
         offset += count
     return grouped
+
+
+def _resolve_preferred_refs(
+    *,
+    preferred_set: tuple[int, ...],
+    target_codepoint: int,
+    target_char_idx: int,
+    char_to_idx: dict[str, int],
+    seed: int,
+) -> tuple[tuple[int, ...], int | None]:
+    if preferred_set:
+        return preferred_set, None
+    ref_gen = torch.Generator().manual_seed(seed)
+    default_cps = default_ref_codepoints(
+        target_codepoint, count=None, generator=ref_gen
+    )
+    font_preferred = tuple(
+        char_to_idx[chr(cp)]
+        for cp in default_cps
+        if chr(cp) in char_to_idx and char_to_idx[chr(cp)] != target_char_idx
+    )
+    return font_preferred, _DEFAULT_NUM_CURATED_REFS
+
+
+def _build_gt_map(
+    splits: dict[str, Tensor],
+    font_targets: Tensor,
+    char_targets: Tensor,
+    char_idx: int,
+) -> dict[int, tuple[str, int]]:
+    gt_map: dict[int, tuple[str, int]] = {}
+    for split_name, indices in splits.items():
+        if not indices.numel():
+            continue
+        matching = indices[char_targets[indices] == char_idx]
+        for idx in matching.tolist():
+            gt_map[int(font_targets[idx])] = (split_name, idx)
+    return gt_map
 
 
 def build_font_tasks(
@@ -483,13 +638,7 @@ def build_font_tasks(
         for name in ("train", "val", "sfsc", "ufsc")
     )
 
-    gt_map: dict[int, tuple[str, int]] = {}
-    for split_name, indices in splits.items():
-        if not indices.numel():
-            continue
-        matching = indices[char_targets[indices] == char_idx]
-        for idx in matching.tolist():
-            gt_map[int(font_targets[idx])] = (split_name, idx)
+    gt_map = _build_gt_map(splits, font_targets, char_targets, char_idx)
 
     font_glyph_indices = (
         _group_indices_by_font(font_targets, num_fonts) if mode == "str" else []
@@ -499,9 +648,16 @@ def build_font_tasks(
     tasks: list[FontTask] = []
     root_resolved = fonts_root.resolve()
     preferred_set = tuple(c for c in preferred_ref_char_indices if c != char_idx)
+    char_to_idx = dict(
+        zip(character_classes, range(len(character_classes)), strict=True)
+    )
+    target_codepoint = ord(character_classes[char_idx])
 
     for fidx, font_ref in enumerate(font_classes):
-        if family_filter is not None and re.search(family_filter, font_ref.path) is None:
+        if (
+            family_filter is not None
+            and re.search(family_filter, font_ref.path) is None
+        ):
             continue
         is_unseen = bool(unseen_font_mask[fidx])
         gt_entry = gt_map.get(fidx)
@@ -519,13 +675,21 @@ def build_font_tasks(
         ref_indices: tuple[int, ...] = ()
         ref_chars: tuple[str, ...] = ()
         if mode == "str":
+            font_preferred, max_preferred = _resolve_preferred_refs(
+                preferred_set=preferred_set,
+                target_codepoint=target_codepoint,
+                target_char_idx=char_idx,
+                char_to_idx=char_to_idx,
+                seed=seed + fidx,
+            )
             ref_indices = _choose_style_refs(
                 font_glyph_indices[fidx],
                 char_targets_list,
                 target_char_idx=char_idx,
                 num_references=num_references,
                 seed=seed + fidx,
-                preferred_char_indices=preferred_set,
+                preferred_char_indices=font_preferred,
+                max_preferred=max_preferred,
             )
             ref_chars = tuple(
                 character_classes[char_targets_list[i]] for i in ref_indices
@@ -556,6 +720,7 @@ def _choose_style_refs(
     num_references: int,
     seed: int,
     preferred_char_indices: Sequence[int] = (),
+    max_preferred: int | None = None,
 ) -> tuple[int, ...]:
     if not candidates:
         msg = "Font has no glyphs available in dataset for style references"
@@ -565,14 +730,19 @@ def _choose_style_refs(
     pool = non_target or candidates
 
     chosen: list[int] = []
-    if preferred_char_indices:
+    preferred_limit = (
+        num_references
+        if max_preferred is None
+        else min(max_preferred, num_references)
+    )
+    if preferred_char_indices and preferred_limit > 0:
         char_to_idx: dict[int, int] = {}
         for idx in pool:
             char_to_idx.setdefault(char_targets[idx], idx)
         for pref_c in preferred_char_indices:
-            if len(chosen) >= num_references:
+            if len(chosen) >= preferred_limit:
                 break
-            if pref_c in char_to_idx:
+            if pref_c in char_to_idx and char_to_idx[pref_c] not in chosen:
                 chosen.append(char_to_idx[pref_c])
 
     remaining_pool = [idx for idx in pool if idx not in chosen]
@@ -878,8 +1048,10 @@ def generate_glyphs(
     ref_chars: str = "",
     precision: Precision = "bf16",
     device_str: str | None = None,
+    hparams_path: Path | None = None,
 ) -> Path:
-    detected_mode, hparams = detect_checkpoint_mode(checkpoint_path)
+    hparams, datamodule_hparams = _load_checkpoint_hparams(checkpoint_path)
+    detected_mode = _detect_mode_from_hparams(hparams, checkpoint_path)
     if mode is not None and mode != detected_mode:
         msg = (
             f"--mode {mode} does not match checkpoint {checkpoint_path} "
@@ -888,9 +1060,6 @@ def generate_glyphs(
         raise ValueError(msg)
     resolved_mode = detected_mode
 
-    vae_hparams = cast("dict[str, int]", hparams["vae_checkpoint"])
-    max_len = int(vae_hparams.get("max_len", DEFAULT_MAX_LEN))
-    num_references = int(hparams.get("num_references", 0))
     resolved_glyph_name = glyph_name or default_glyph_name(codepoint)
     resolved_batch_size = batch_size or (128 if resolved_mode == "cls" else 32)
     device = torch.device(
@@ -898,11 +1067,12 @@ def generate_glyphs(
     )
     torch.set_float32_matmul_precision("high")
 
-    LOGGER.info(
-        "Loading CodepointDataset from %s (max_len=%d)...", fonts_root, max_len
-    )
-    dataset = CodepointDataset(
-        root=str(fonts_root), max_length=max_len, patterns=PATTERNS
+    dataset, max_len, num_references = _prepare_generation_dataset(
+        checkpoint_path=checkpoint_path,
+        model_hparams=hparams,
+        datamodule_hparams=datamodule_hparams,
+        hparams_path=hparams_path,
+        fonts_root=fonts_root,
     )
     font_classes = dataset.font_classes
     character_classes = dataset.character_classes
@@ -911,7 +1081,9 @@ def generate_glyphs(
     )
 
     target_char = chr(codepoint)
-    char_to_idx = {ch: idx for idx, ch in enumerate(character_classes)}
+    char_to_idx = dict(
+        zip(character_classes, range(len(character_classes)), strict=True)
+    )
     if target_char not in char_to_idx:
         msg = (
             f"Codepoint U+{codepoint:04X} ({target_char!r}) "
@@ -1051,6 +1223,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to a FlowVecFont CLS or STR checkpoint (.ckpt).",
     )
     parser.add_argument(
+        "--hparams",
+        "--hparams-file",
+        "--hparams-path",
+        dest="hparams_path",
+        type=Path,
+        default=None,
+        help=(
+            "Path to the Lightning hparams.yaml (or its directory). "
+            "Defaults to the hparams.yaml next to the checkpoint's checkpoints/ dir."
+        ),
+    )
+    parser.add_argument(
         "--mode",
         choices=("cls", "str"),
         default=None,
@@ -1129,8 +1313,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--ref-chars",
         default="",
         help=(
-            "Optional preferred reference characters for STR mode (e.g. 'HOR$'); "
-            "missing characters fall back to seeded random glyphs from the font."
+            "Optional preferred reference characters for STR mode (e.g. 'HOR$'). "
+            "When omitted, defaults to category-matched references from "
+            "default_ref_codepoints for the first two slots, filling remaining "
+            "slots with seeded random glyphs from the font."
         ),
     )
     parser.add_argument(
@@ -1169,6 +1355,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         ref_chars=args.ref_chars,
         precision=args.precision,
         device_str=args.device,
+        hparams_path=args.hparams_path,
     )
 
 

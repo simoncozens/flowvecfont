@@ -1,3 +1,4 @@
+import ast
 from pathlib import Path
 from typing import cast
 
@@ -62,6 +63,11 @@ class LitFlow(LightningModule):
             msg = f"align_sigma_floor must be positive, got {align_sigma_floor}"
             raise ValueError(msg)
         self.save_hyperparameters(ignore=["compile_model", "compile_mode"])
+        if isinstance(vae_checkpoint, str) and vae_checkpoint.lstrip().startswith("{"):
+            parsed = ast.literal_eval(vae_checkpoint)
+            if isinstance(parsed, dict):
+                vae_checkpoint = parsed
+                self.save_hyperparameters({"vae_checkpoint": vae_checkpoint})
         if isinstance(vae_checkpoint, dict):
             self.vae = VAE(**vae_checkpoint)
         else:

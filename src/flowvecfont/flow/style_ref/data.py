@@ -45,12 +45,18 @@ _SYMBOL_REF_POOL = tuple(ord(c) for c in "HOnoS8")
 _DEFAULT_NUM_CURATED_REFS = 2
 
 
-def default_ref_codepoints(target_codepoint: int) -> list[int]:
-    """Return two structurally relevant, non-copyable style reference codepoints.
+def default_ref_codepoints(
+    target_codepoint: int,
+    *,
+    count: int | None = _DEFAULT_NUM_CURATED_REFS,
+    generator: torch.Generator | None = None,
+) -> list[int]:
+    """Return structurally relevant, non-copyable style reference codepoints.
 
-    Draws two distinct codepoints (never the target itself) from a category
-    pool matching ``target_codepoint``; remaining reference slots are filled
-    randomly by :class:`ReferenceDataset`.
+    Draws distinct codepoints (never the target itself) from a category pool
+    matching ``target_codepoint``; remaining reference slots are filled
+    randomly by :class:`ReferenceDataset` or ``flow-generate``. Pass
+    ``count=None`` to return the full shuffled candidate pool.
     """
     ch = chr(target_codepoint)
     category = unicodedata.category(ch)
@@ -66,8 +72,8 @@ def default_ref_codepoints(target_codepoint: int) -> list[int]:
         pool = _SYMBOL_REF_POOL
 
     candidates = [cp for cp in pool if cp != target_codepoint]
-    count = min(_DEFAULT_NUM_CURATED_REFS, len(candidates))
-    perm = torch.randperm(len(candidates))[:count].tolist()
+    n = len(candidates) if count is None else min(count, len(candidates))
+    perm = torch.randperm(len(candidates), generator=generator)[:n].tolist()
     return [candidates[i] for i in perm]
 
 type LocationMode = Literal["default", "random", "random_named_instance"]
@@ -355,6 +361,9 @@ class ReferenceDataset[T](Dataset[T]):
         if remaining > 0:
             excluded = {target_index, *chosen}
             chosen.extend(self._choose_random_refs(candidates, excluded, remaining))
+        if len(chosen) > 1:
+            perm = torch.randperm(len(chosen)).tolist()
+            chosen = [chosen[i] for i in perm]
         return chosen
 
     def __getitem__(self, index: int) -> T:
@@ -445,7 +454,9 @@ class GoogleFontsDataModule(LightningDataModule):
         train_location: Literal["default", "random", "random_named_instance"] = (
             "random_named_instance"
         ),
-        eval_location: Literal["default", "random", "random_named_instance"] = "default",
+        eval_location: Literal["default", "random", "random_named_instance"] = (
+            "default"
+        ),
         ref_codepoints_fn: Callable[[int], Sequence[int]] | None = (
             default_ref_codepoints
         ),

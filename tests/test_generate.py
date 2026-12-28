@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import unittest
 import xml.etree.ElementTree as ET
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import torch
 from fontTools.ufoLib.glifLib import readGlyphFromString
@@ -9,6 +12,7 @@ from torchfont import ElementType, Outline
 
 from flowvecfont.generate import (
     _choose_style_refs,
+    build_font_tasks,
     default_glyph_name,
     outline_to_svg_path,
     parse_codepoint,
@@ -16,6 +20,9 @@ from flowvecfont.generate import (
     render_comparison_svg,
     render_glif,
 )
+
+if TYPE_CHECKING:
+    from torchfont.datasets import CodepointDataset
 
 
 def _sample_square_and_curve_outline() -> Outline:
@@ -157,16 +164,80 @@ class TestGenerate(unittest.TestCase):
         self.assertEqual(len(small_refs), 4)
         self.assertTrue(set(small_refs).issubset({0, 1}))
 
-        # Preferred characters prioritized
+        # Preferred characters prioritized and capped by max_preferred
         pref_refs = _choose_style_refs(
             [0, 1, 2, 3, 4],
             char_targets,
             target_char_idx=30,
             num_references=4,
             seed=123,
-            preferred_char_indices=[50, 10],
+            preferred_char_indices=[999, 50, 10, 20],
+            max_preferred=2,
         )
         self.assertEqual(pref_refs[:2], (4, 0))
+        self.assertEqual(len(set(pref_refs)), 4)
+
+    def test_build_font_tasks_uses_default_ref_codepoints(self) -> None:
+        chars = list("aenoshHOR$£")
+        num_chars = len(chars)
+        num_fonts = 3
+        font_classes = [
+            SimpleNamespace(path=f"/fonts/font_{i}.ttf", face_index=0)
+            for i in range(num_fonts)
+        ]
+        font_targets = torch.repeat_interleave(torch.arange(num_fonts), num_chars)
+        character_targets = torch.arange(num_chars).repeat(num_fonts)
+        dummy_ds = cast(
+            "CodepointDataset",
+            SimpleNamespace(
+                font_classes=font_classes,
+                character_classes=chars,
+                font_targets=font_targets,
+                character_targets=character_targets,
+            ),
+        )
+
+        # Default (no --ref-chars): slots 0..1 come from lowercase pool (excluding 'a')
+        tasks_1, _ = build_font_tasks(
+            dummy_ds,
+            fonts_root=Path("/fonts"),
+            char_idx=0,
+            mode="str",
+            num_references=4,
+            seed=7,
+            font_filter="all",
+        )
+        tasks_2, _ = build_font_tasks(
+            dummy_ds,
+            fonts_root=Path("/fonts"),
+            char_idx=0,
+            mode="str",
+            num_references=4,
+            seed=7,
+            font_filter="all",
+        )
+        self.assertEqual(
+            [t.style_ref_chars for t in tasks_1],
+            [t.style_ref_chars for t in tasks_2],
+        )
+        for task in tasks_1:
+            self.assertEqual(len(task.style_ref_chars), 4)
+            self.assertNotIn("a", task.style_ref_chars)
+            self.assertTrue(set(task.style_ref_chars[:2]).issubset(set("noeshr")))
+
+        # Explicit --ref-chars overrides defaults in exact order
+        explicit_tasks, _ = build_font_tasks(
+            dummy_ds,
+            fonts_root=Path("/fonts"),
+            char_idx=0,
+            mode="str",
+            num_references=4,
+            seed=7,
+            font_filter="all",
+            preferred_ref_char_indices=[chars.index("H"), chars.index("O")],
+        )
+        for task in explicit_tasks:
+            self.assertEqual(task.style_ref_chars[:2], ("H", "O"))
 
 
 if __name__ == "__main__":
