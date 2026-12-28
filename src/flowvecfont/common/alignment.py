@@ -63,6 +63,21 @@ class AlignmentGapStats:
         return self.num_x_groups + self.num_y_groups
 
 
+@dataclass(frozen=True)
+class AxisDriftStats:
+    """Intrinsic off-axis drift (in EM) on near-vertical/near-horizontal segments."""
+
+    num_v_segs: int
+    num_h_segs: int
+    mean_drift_em: float | None
+    max_drift_em: float | None
+    exact_frac: float | None
+
+    @property
+    def num_segs(self) -> int:
+        return self.num_v_segs + self.num_h_segs
+
+
 def slant_to_tan_theta(slant_deg: float | None) -> float:
     """Convert OpenType slant angle (negative for right-leaning italic) to tan(theta).
 
@@ -337,16 +352,200 @@ def measure_alignment_gap(
     )
 
 
+def _collect_on_curve_points(
+    outline: Outline, tan_theta: float
+) -> list[tuple[float, float, float]]:
+    points: list[tuple[float, float, float]] = []
+    for kind, row in zip(
+        outline.types.tolist(), outline.coords.tolist(), strict=True
+    ):
+        etype = ElementType(kind)
+        if etype is ElementType.END:
+            break
+        if etype not in _ON_CURVE_TYPES:
+            continue
+        px, py = float(row[4]), float(row[5])
+        if math.isfinite(px) and math.isfinite(py):
+            points.append((px, py, px - py * tan_theta))
+    return points
+
+
+def _nearest_point_idx(
+    gx: float,
+    gy: float,
+    pred_points: list[tuple[float, float, float]],
+    max_dist_sq: float,
+) -> int:
+    best_j = -1
+    best_d2 = max_dist_sq
+    for j, (px, py, _pxp) in enumerate(pred_points):
+        d2 = (px - gx) ** 2 + (py - gy) ** 2
+        if d2 <= best_d2:
+            best_d2 = d2
+            best_j = j
+    return best_j
+
+
+def measure_matched_alignment_gap(
+    gt_outline: Outline,
+    pred_outline: Outline,
+    *,
+    slant_deg: float | None = 0.0,
+    tol: float = DEFAULT_ALIGNMENT_TOL,
+    match_radius: float = 0.05,
+) -> AlignmentGapStats:
+    """Measure alignment gap on GT groups using nearest-neighbor on-curve matching.
+
+    Unlike :func:`measure_alignment_gap`, this works when ``pred_outline`` has a
+    different element count or topology from ``gt_outline`` (e.g. freely generated
+    glyphs). Each GT point in a group is matched to the closest finite on-curve
+    point in ``pred_outline`` within ``match_radius`` (in EM). Groups whose matched
+    points collapse to fewer than two distinct predicted points are skipped so
+    degenerate collapses cannot report a spurious zero span.
+    """
+    groups = extract_alignment_groups(gt_outline, slant_deg=slant_deg, tol=tol)
+    tan_theta = groups.tan_theta
+    gt_coords = gt_outline.coords.tolist()
+    pred_points = _collect_on_curve_points(pred_outline, tan_theta)
+    if not pred_points:
+        return AlignmentGapStats(0, 0, None, None, None, None, None, None)
+
+    max_dist_sq = match_radius * match_radius
+
+    def _eval_axis(
+        axis_groups: list[list[int]], *, is_x: bool
+    ) -> tuple[list[float], list[float]]:
+        spans: list[float] = []
+        gt_errs: list[float] = []
+        for indices in axis_groups:
+            matched_ids: list[int] = []
+            pred_vals: list[float] = []
+            gt_vals: list[float] = []
+            for idx in indices:
+                gx = float(gt_coords[idx][4])
+                gy = float(gt_coords[idx][5])
+                best_j = _nearest_point_idx(gx, gy, pred_points, max_dist_sq)
+                if best_j < 0:
+                    continue
+                matched_ids.append(best_j)
+                _px, py, pxp = pred_points[best_j]
+                pred_vals.append(pxp if is_x else py)
+                gt_vals.append(gx - gy * tan_theta if is_x else gy)
+            if len(set(matched_ids)) < 2:  # noqa: PLR2004
+                continue
+            spans.append(max(pred_vals) - min(pred_vals))
+            gt_errs.extend(
+                abs(p - g) for p, g in zip(pred_vals, gt_vals, strict=True)
+            )
+        return spans, gt_errs
+
+    x_spans, x_errs = _eval_axis(groups.x_groups, is_x=True)
+    y_spans, y_errs = _eval_axis(groups.y_groups, is_x=False)
+    all_spans = x_spans + y_spans
+    all_errs = x_errs + y_errs
+
+    return AlignmentGapStats(
+        num_x_groups=len(x_spans),
+        num_y_groups=len(y_spans),
+        mean_span_em=sum(all_spans) / len(all_spans) if all_spans else None,
+        max_span_em=max(all_spans) if all_spans else None,
+        x_max_span_em=max(x_spans) if x_spans else None,
+        y_max_span_em=max(y_spans) if y_spans else None,
+        mean_gt_err_em=sum(all_errs) / len(all_errs) if all_errs else None,
+        max_gt_err_em=max(all_errs) if all_errs else None,
+    )
+
+
+def _iter_straight_segments(
+    outline: Outline, tan_theta: float
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    current: tuple[float, float] | None = None
+    start: tuple[float, float] | None = None
+
+    for kind, row in zip(
+        outline.types.tolist(), outline.coords.tolist(), strict=True
+    ):
+        etype = ElementType(kind)
+        if etype is ElementType.END:
+            break
+        if etype is ElementType.CLOSE:
+            if current is not None and start is not None:
+                segments.append((current, start))
+            current = start = None
+            continue
+        if etype not in _ON_CURVE_TYPES:
+            continue
+        x, y = float(row[4]), float(row[5])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            current = None
+            continue
+        pt = (x - y * tan_theta, y)
+        if etype is ElementType.MOVE_TO:
+            start = pt
+        elif etype is ElementType.LINE_TO and current is not None:
+            segments.append((current, pt))
+        current = pt
+    return segments
+
+
+def measure_axis_segment_drift(
+    outline: Outline,
+    *,
+    slant_deg: float | None = 0.0,
+    min_length: float = 0.03,
+    max_angle_deg: float = 15.0,
+    exact_tol: float = DEFAULT_ALIGNMENT_TOL,
+) -> AxisDriftStats:
+    """Measure intrinsic off-axis wobble on near-vertical/near-horizontal lines.
+
+    Walks straight segments (``LINE_TO`` and ``CLOSE``) of length ``>= min_length``
+    in deslanted ``(x', y)`` coordinates. Any segment within ``max_angle_deg`` of
+    vertical or horizontal contributes its transverse drift (``|dx'|`` or ``|dy|``).
+    Requires no ground truth.
+    """
+    tan_theta = slant_to_tan_theta(slant_deg)
+    max_tan = math.tan(math.radians(max_angle_deg))
+    min_len_sq = min_length * min_length
+
+    v_drifts: list[float] = []
+    h_drifts: list[float] = []
+    for p0, p1 in _iter_straight_segments(outline, tan_theta):
+        dx = abs(p1[0] - p0[0])
+        dy = abs(p1[1] - p0[1])
+        if dx * dx + dy * dy < min_len_sq:
+            continue
+        if dy > 0.0 and dx <= dy * max_tan:
+            v_drifts.append(dx)
+        elif dx > 0.0 and dy <= dx * max_tan:
+            h_drifts.append(dy)
+
+    all_drifts = v_drifts + h_drifts
+    if not all_drifts:
+        return AxisDriftStats(0, 0, None, None, None)
+    exact_count = sum(d <= exact_tol for d in all_drifts)
+    return AxisDriftStats(
+        num_v_segs=len(v_drifts),
+        num_h_segs=len(h_drifts),
+        mean_drift_em=sum(all_drifts) / len(all_drifts),
+        max_drift_em=max(all_drifts),
+        exact_frac=exact_count / len(all_drifts),
+    )
+
+
 __all__ = [
     "DEFAULT_ALIGNMENT_TOL",
     "DEFAULT_ALIGN_HUBER_BETA",
     "DEFAULT_ALIGN_SIGMA_FLOOR",
     "AlignmentGapStats",
     "AlignmentGroups",
+    "AxisDriftStats",
     "alignment_loss",
     "encode_alignment_groups",
     "extract_alignment_groups",
     "measure_alignment_gap",
+    "measure_axis_segment_drift",
+    "measure_matched_alignment_gap",
     "scaled_slant_deg",
     "slant_to_tan_theta",
 ]

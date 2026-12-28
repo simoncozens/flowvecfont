@@ -16,6 +16,8 @@ from flowvecfont.common.alignment import (
     encode_alignment_groups,
     extract_alignment_groups,
     measure_alignment_gap,
+    measure_axis_segment_drift,
+    measure_matched_alignment_gap,
     scaled_slant_deg,
     slant_to_tan_theta,
 )
@@ -366,6 +368,63 @@ class TestAlignmentGroupsAndLoss(unittest.TestCase):
         self.assertAlmostEqual(
             cast("float", pert.max_span_em), max(expected_x_span, 0.004), places=6
         )
+
+    def test_measure_matched_alignment_gap_handles_extra_points(self) -> None:
+        slant_deg = -12.0
+        gt = _make_e_outline(slant_deg=slant_deg)
+        # Insert an extra LINE_TO point mid-contour so element indices shift,
+        # and perturb the former index 6 (now index 7) by +0.004 in x.
+        extra_type = torch.tensor([ElementType.LINE_TO.value], dtype=torch.long)
+        extra_x = 0.1 + 0.35 * slant_to_tan_theta(slant_deg)
+        extra_coord = torch.tensor([[0.0, 0.0, 0.0, 0.0, extra_x, 0.35]])
+        pred_types = torch.cat([gt.types[:1], extra_type, gt.types[1:]])
+        pred_coords = torch.cat([gt.coords[:1], extra_coord, gt.coords[1:]], dim=0)
+        pred_coords[7, 4] += 0.004
+        pred = Outline(pred_types, pred_coords)
+
+        matched = measure_matched_alignment_gap(
+            gt, pred, slant_deg=slant_deg, tol=1e-4, match_radius=0.05
+        )
+        self.assertEqual(matched.num_x_groups, 4)
+        self.assertEqual(matched.num_y_groups, 6)
+        self.assertAlmostEqual(cast("float", matched.x_max_span_em), 0.004, places=6)
+        self.assertAlmostEqual(cast("float", matched.y_max_span_em), 0.0, places=6)
+
+    def test_measure_axis_segment_drift_upright_italic_and_perturbed(self) -> None:
+        slant_deg = -12.0
+        gt_italic = _make_e_outline(slant_deg=slant_deg)
+        clean = measure_axis_segment_drift(gt_italic, slant_deg=slant_deg)
+        self.assertGreater(clean.num_v_segs, 0)
+        self.assertGreater(clean.num_h_segs, 0)
+        self.assertAlmostEqual(cast("float", clean.max_drift_em), 0.0, places=6)
+        self.assertAlmostEqual(cast("float", clean.exact_frac), 1.0, places=6)
+
+        # Tilt the left stem top point (index 1) by +0.005 em in x
+        wobbly_coords = gt_italic.coords.clone()
+        wobbly_coords[1, 4] += 0.005
+        wobbly = measure_axis_segment_drift(
+            Outline(gt_italic.types.clone(), wobbly_coords), slant_deg=slant_deg
+        )
+        self.assertAlmostEqual(cast("float", wobbly.max_drift_em), 0.005, places=6)
+        self.assertLess(cast("float", wobbly.exact_frac), 1.0)
+
+    def test_litflow_accepts_stringified_vae_checkpoint_dict(self) -> None:
+        lit = StrLitFlow(
+            vae_checkpoint=(
+                "{'d_model': 32, 'nhead': 2, 'dim_feedforward': 64, "
+                "'num_layers': 1, 'max_len': 16, 'num_latent_tokens': 4, "
+                "'latent_dim': 8}"
+            ),
+            d_model=32,
+            nhead=2,
+            dim_feedforward=64,
+            num_layers=1,
+            num_references=2,
+            num_characters=10,
+            compile_model=False,
+        )
+        self.assertEqual(lit.vae.d_model, 32)
+        self.assertIsInstance(lit.hparams["vae_checkpoint"], dict)
 
     def test_sample_mask_and_litflow_gradient_isolation(self) -> None:
         max_len = 16
