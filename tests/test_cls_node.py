@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import types
 import unittest
+from pathlib import Path
 from typing import Any, cast
 
 import torch
+import yaml
+from torch import nn
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import LambdaLR
 from torchfont import CodepointData, ElementType, FontRef, GlyphRef, Outline
 
 from flowvecfont.common.alignment import (
@@ -13,8 +18,20 @@ from flowvecfont.common.alignment import (
     extract_node_alignment_groups,
 )
 from flowvecfont.common.nodes import outline_to_nodes
+from flowvecfont.common.optim import (
+    build_flow_optimizer,
+    build_lr_scheduler,
+    resolve_total_steps,
+)
+from flowvecfont.flow.cls.cli import (
+    _FIT_RESUME_OVERRIDE_KEYS as CLS_RESUME_KEYS,
+)
 from flowvecfont.flow.cls.data import get_collate_fn
 from flowvecfont.flow.cls.lit_module import LitFlow as ClsLitFlow
+from flowvecfont.flow.style_ref.cli import (
+    _FIT_RESUME_OVERRIDE_KEYS as STR_RESUME_KEYS,
+)
+from flowvecfont.flow.style_ref.lit_module import LitFlow as StrLitFlow
 
 
 def _make_rect_outline(
@@ -204,6 +221,219 @@ class TestClsNodeAndAlignment(unittest.TestCase):
         node_model._trainer = cast("Any", fake_trainer)  # noqa: SLF001
         with self.assertRaises(ValueError):
             node_model.on_fit_start()
+
+    def test_optimizer_weight_decay_and_lr_scheduler(self) -> None:
+        net = nn.Sequential(nn.Linear(8, 8), nn.LayerNorm(8), nn.Linear(8, 4))
+        opt_zero = build_flow_optimizer(net, lr=1e-4, weight_decay=0.0)
+        self.assertEqual(len(opt_zero.param_groups), 1)
+        self.assertEqual(opt_zero.param_groups[0]["weight_decay"], 0.0)
+
+        opt_wd = build_flow_optimizer(net, lr=1e-4, weight_decay=0.02)
+        self.assertEqual(len(opt_wd.param_groups), 2)
+        decay_group, nodecay_group = opt_wd.param_groups
+        self.assertAlmostEqual(decay_group["weight_decay"], 0.02)
+        self.assertEqual(nodecay_group["weight_decay"], 0.0)
+        # Two Linear weights (2D) decay; LayerNorm weight + 3 biases (1D) do not
+        self.assertEqual(len(decay_group["params"]), 2)
+        self.assertEqual(len(nodecay_group["params"]), 4)
+        self.assertTrue(all(p.ndim > 1 for p in decay_group["params"]))
+
+        sched = build_lr_scheduler(
+            opt_wd,
+            lr_schedule="cosine",
+            total_steps=100,
+            warmup_steps=10,
+            min_lr_ratio=0.1,
+        )
+        self.assertAlmostEqual(float(sched.get_last_lr()[0]), 1e-4 * 0.1, places=9)
+        for _ in range(9):
+            opt_wd.step()
+            sched.step()
+        self.assertAlmostEqual(float(sched.get_last_lr()[0]), 1e-4, places=9)
+        opt_wd.step()
+        sched.step()  # step 10: start of cosine decay
+        self.assertAlmostEqual(float(sched.get_last_lr()[0]), 1e-4, places=9)
+        for _ in range(45):  # step 55: midpoint of 90-step decay
+            opt_wd.step()
+            sched.step()
+        self.assertAlmostEqual(float(sched.get_last_lr()[0]), 1e-4 * 0.55, places=8)
+        for _ in range(45):  # step 100: end of decay
+            opt_wd.step()
+            sched.step()
+        self.assertAlmostEqual(float(sched.get_last_lr()[0]), 1e-4 * 0.1, places=9)
+        for _ in range(20):  # beyond total_steps stays clamped
+            opt_wd.step()
+            sched.step()
+        self.assertAlmostEqual(float(sched.get_last_lr()[0]), 1e-4 * 0.1, places=9)
+
+        opt_const = build_flow_optimizer(net, lr=2e-4, weight_decay=0.0)
+        sched_const = build_lr_scheduler(
+            opt_const,
+            lr_schedule="constant",
+            total_steps=50,
+            warmup_steps=4,
+        )
+        self.assertAlmostEqual(
+            float(sched_const.get_last_lr()[0]), 2e-4 * 0.25, places=9
+        )
+        for _ in range(10):
+            opt_const.step()
+            sched_const.step()
+        self.assertAlmostEqual(float(sched_const.get_last_lr()[0]), 2e-4, places=9)
+
+        self.assertEqual(resolve_total_steps(None, default=123), 123)
+        self.assertEqual(
+            resolve_total_steps(types.SimpleNamespace(max_steps=400_000)),
+            400_000,
+        )
+        self.assertEqual(
+            resolve_total_steps(
+                types.SimpleNamespace(max_steps=-1, estimated_stepping_batches=5_000)
+            ),
+            5_000,
+        )
+        self.assertEqual(
+            resolve_total_steps(
+                types.SimpleNamespace(
+                    max_steps=-1, estimated_stepping_batches=float("inf")
+                ),
+                default=999,
+            ),
+            999,
+        )
+
+    def test_cls_and_str_regularization_and_cosine_config(self) -> None:
+        vae_cfg: dict[str, object] = {
+            "d_model": 32,
+            "nhead": 2,
+            "dim_feedforward": 64,
+            "num_layers": 2,
+            "max_len": 16,
+            "num_latent_tokens": 4,
+            "latent_dim": 8,
+            "representation": "node",
+        }
+        cls_default = ClsLitFlow(
+            vae_checkpoint=vae_cfg,
+            d_model=32,
+            nhead=2,
+            dim_feedforward=64,
+            num_layers=2,
+            num_fonts=5,
+            num_characters=7,
+            compile_model=False,
+        )
+        self.assertIsInstance(cls_default.configure_optimizers(), AdamW)
+
+        cls_dropout = 0.1
+        cls_reg = ClsLitFlow(
+            vae_checkpoint=vae_cfg,
+            d_model=32,
+            nhead=2,
+            dim_feedforward=64,
+            num_layers=2,
+            num_fonts=5,
+            num_characters=7,
+            dropout=cls_dropout,
+            lr=1e-4,
+            weight_decay=0.01,
+            lr_schedule="cosine",
+            lr_warmup_steps=10,
+            lr_min_ratio=0.05,
+            compile_model=False,
+        )
+        cls_reg._trainer = cast("Any", types.SimpleNamespace(max_steps=100))  # noqa: SLF001
+        self.assertTrue(
+            any(
+                isinstance(m, nn.Dropout) and m.p == cls_dropout
+                for m in cls_reg.model.modules()
+            )
+        )
+        cls_opt_cfg = cls_reg.configure_optimizers()
+        self.assertIsInstance(cls_opt_cfg, dict)
+        cls_opt_dict = cast("dict[str, Any]", cls_opt_cfg)
+        self.assertIsInstance(cls_opt_dict["optimizer"], AdamW)
+        self.assertEqual(len(cls_opt_dict["optimizer"].param_groups), 2)
+        self.assertIsInstance(cls_opt_dict["lr_scheduler"]["scheduler"], LambdaLR)
+        self.assertEqual(cls_opt_dict["lr_scheduler"]["interval"], "step")
+
+        str_dropout = 0.15
+        str_reg = StrLitFlow(
+            vae_checkpoint=vae_cfg,
+            d_model=32,
+            nhead=2,
+            dim_feedforward=64,
+            num_layers=2,
+            num_references=2,
+            num_characters=7,
+            dropout=str_dropout,
+            lr=1e-4,
+            weight_decay=0.01,
+            lr_schedule="cosine",
+            lr_warmup_steps=10,
+            lr_min_ratio=0.05,
+            compile_model=False,
+        )
+        str_reg._trainer = cast("Any", types.SimpleNamespace(max_steps=100))  # noqa: SLF001
+        self.assertTrue(
+            any(
+                isinstance(m, nn.Dropout) and m.p == str_dropout
+                for m in str_reg.model.modules()
+            )
+        )
+        str_opt_cfg = str_reg.configure_optimizers()
+        self.assertIsInstance(str_opt_cfg, dict)
+
+        with self.assertRaises(ValueError):
+            ClsLitFlow(
+                vae_checkpoint=vae_cfg,
+                d_model=32,
+                nhead=3,
+                dim_feedforward=64,
+                num_layers=2,
+                num_fonts=5,
+                num_characters=7,
+                compile_model=False,
+            )
+        with self.assertRaises(ValueError):
+            ClsLitFlow(
+                vae_checkpoint=vae_cfg,
+                d_model=32,
+                nhead=2,
+                dim_feedforward=64,
+                num_layers=2,
+                num_fonts=5,
+                num_characters=7,
+                dropout=1.0,
+                compile_model=False,
+            )
+
+    def test_lgc_large_config_and_resume_keys(self) -> None:
+        cfg_path = (
+            Path(__file__).resolve().parents[1] / "configs" / "cls_node_lgc_large.yaml"
+        )
+        cfg = yaml.safe_load(cfg_path.read_text())
+        model_cfg = cfg["model"]
+        self.assertEqual(model_cfg["d_model"], 1024)
+        self.assertEqual(model_cfg["nhead"], 16)
+        self.assertEqual(model_cfg["dim_feedforward"], 4096)
+        self.assertEqual(model_cfg["num_layers"], 24)
+        self.assertEqual(model_cfg["d_model"] % model_cfg["nhead"], 0)
+        self.assertEqual(model_cfg["dropout"], 0.1)
+        self.assertEqual(model_cfg["weight_decay"], 0.01)
+        self.assertEqual(model_cfg["lr_schedule"], "cosine")
+        self.assertEqual(cfg["data"]["codepoints"], "LGC_ALL")
+        self.assertEqual(cfg["data"]["representation"], "node")
+
+        for key in (
+            "dropout",
+            "weight_decay",
+            "lr_schedule",
+            "lr_warmup_steps",
+            "lr_min_ratio",
+        ):
+            self.assertIn(key, CLS_RESUME_KEYS)
+            self.assertIn(key, STR_RESUME_KEYS)
 
 
 if __name__ == "__main__":

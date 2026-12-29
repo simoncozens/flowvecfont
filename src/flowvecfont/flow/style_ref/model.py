@@ -41,6 +41,9 @@ class Flow(nn.Module):
         dropout: float = 0.0,
     ) -> None:
         super().__init__()
+        if d_model % nhead != 0:
+            msg = f"d_model ({d_model}) must be divisible by nhead ({nhead})"
+            raise ValueError(msg)
         self.num_latent_tokens = num_latent_tokens
         self.num_characters = num_characters
 

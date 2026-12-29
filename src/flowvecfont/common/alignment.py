@@ -650,6 +650,28 @@ def measure_axis_segment_drift(
     )
 
 
+def validate_alignment_hparams(
+    *,
+    align_loss_weight: float,
+    align_min_t: float,
+    align_huber_beta: float,
+    align_sigma_floor: float,
+) -> None:
+    """Validate alignment-loss hyperparameters shared by Flow modules."""
+    if not 0.0 <= align_min_t <= 1.0:
+        msg = f"align_min_t must be in [0, 1], got {align_min_t}"
+        raise ValueError(msg)
+    if align_loss_weight < 0.0:
+        msg = f"align_loss_weight must be non-negative, got {align_loss_weight}"
+        raise ValueError(msg)
+    if align_huber_beta < 0.0:
+        msg = f"align_huber_beta must be non-negative, got {align_huber_beta}"
+        raise ValueError(msg)
+    if align_sigma_floor <= 0.0:
+        msg = f"align_sigma_floor must be positive, got {align_sigma_floor}"
+        raise ValueError(msg)
+
+
 __all__ = [
     "DEFAULT_ALIGNMENT_TOL",
     "DEFAULT_ALIGN_HUBER_BETA",
@@ -667,4 +689,5 @@ __all__ = [
     "measure_matched_alignment_gap",
     "scaled_slant_deg",
     "slant_to_tan_theta",
+    "validate_alignment_hparams",
 ]

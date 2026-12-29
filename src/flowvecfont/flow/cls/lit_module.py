@@ -1,24 +1,30 @@
 import ast
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import torch
 from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
 )
 from lightning.pytorch import LightningModule
+from lightning.pytorch.utilities.types import OptimizerLRScheduler
 from torch import Tensor
-from torch.optim import AdamW
 
 from flowvecfont.common.alignment import (
     DEFAULT_ALIGN_HUBER_BETA,
     DEFAULT_ALIGN_SIGMA_FLOOR,
     compute_flow_alignment_loss,
+    validate_alignment_hparams,
 )
 from flowvecfont.common.evaluation import (
     _prepare_evaluation,
     chamfer_distance,
     outlines_from_tensors,
+)
+from flowvecfont.common.optim import (
+    configure_flow_optimizers,
+    resolve_total_steps,
+    validate_optim_hparams,
 )
 from flowvecfont.flow.cls.data import TEST_SPLITS, ClsBatch
 from flowvecfont.flow.cls.model import Flow
@@ -37,7 +43,12 @@ class LitFlow(LightningModule):
         num_layers: int,
         num_fonts: int,
         num_characters: int,
+        dropout: float = 0.0,
         lr: float = 1e-4,
+        weight_decay: float = 0.0,
+        lr_schedule: Literal["constant", "cosine"] = "constant",
+        lr_warmup_steps: int = 0,
+        lr_min_ratio: float = 0.01,
         compile_model: bool = True,
         compile_mode: str = "max-autotune",
         num_train_timesteps: int = 1000,
@@ -50,18 +61,19 @@ class LitFlow(LightningModule):
         if vae_checkpoint is None:
             msg = "vae_checkpoint is required unless loading from a checkpoint"
             raise ValueError(msg)
-        if not 0.0 <= align_min_t <= 1.0:
-            msg = f"align_min_t must be in [0, 1], got {align_min_t}"
-            raise ValueError(msg)
-        if align_loss_weight < 0.0:
-            msg = f"align_loss_weight must be non-negative, got {align_loss_weight}"
-            raise ValueError(msg)
-        if align_huber_beta < 0.0:
-            msg = f"align_huber_beta must be non-negative, got {align_huber_beta}"
-            raise ValueError(msg)
-        if align_sigma_floor <= 0.0:
-            msg = f"align_sigma_floor must be positive, got {align_sigma_floor}"
-            raise ValueError(msg)
+        validate_optim_hparams(
+            dropout=dropout,
+            weight_decay=weight_decay,
+            lr_schedule=lr_schedule,
+            lr_warmup_steps=lr_warmup_steps,
+            lr_min_ratio=lr_min_ratio,
+        )
+        validate_alignment_hparams(
+            align_loss_weight=align_loss_weight,
+            align_min_t=align_min_t,
+            align_huber_beta=align_huber_beta,
+            align_sigma_floor=align_sigma_floor,
+        )
         self.save_hyperparameters(ignore=["compile_model", "compile_mode"])
         if isinstance(vae_checkpoint, str) and vae_checkpoint.lstrip().startswith("{"):
             parsed = ast.literal_eval(vae_checkpoint)
@@ -103,11 +115,17 @@ class LitFlow(LightningModule):
             num_layers=num_layers,
             num_fonts=num_fonts,
             num_characters=num_characters,
+            dropout=dropout,
         )
         self.noise_scheduler = FlowMatchEulerDiscreteScheduler(
             num_train_timesteps=num_train_timesteps
         )
+        self.dropout = dropout
         self.lr = lr
+        self.weight_decay = weight_decay
+        self.lr_schedule = lr_schedule
+        self.lr_warmup_steps = lr_warmup_steps
+        self.lr_min_ratio = lr_min_ratio
         self.compile_model = compile_model
         self.num_train_timesteps = num_train_timesteps
         self.align_loss_weight = align_loss_weight
@@ -425,5 +443,13 @@ class LitFlow(LightningModule):
         )
         return self.vae.decoder(latent)
 
-    def configure_optimizers(self) -> AdamW:
-        return AdamW(self.model.parameters(), lr=self.lr, weight_decay=0.0, fused=True)
+    def configure_optimizers(self) -> OptimizerLRScheduler:
+        return configure_flow_optimizers(
+            self.model,
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            lr_schedule=self.lr_schedule,
+            lr_warmup_steps=self.lr_warmup_steps,
+            lr_min_ratio=self.lr_min_ratio,
+            total_steps=resolve_total_steps(self._trainer),
+        )

@@ -19,7 +19,12 @@ _FIT_RESUME_OVERRIDE_KEYS = (
     "align_min_t",
     "align_huber_beta",
     "align_sigma_floor",
+    "dropout",
     "lr",
+    "weight_decay",
+    "lr_schedule",
+    "lr_warmup_steps",
+    "lr_min_ratio",
 )
 
 
