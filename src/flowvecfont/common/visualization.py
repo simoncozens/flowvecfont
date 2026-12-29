@@ -13,9 +13,13 @@ from matplotlib.path import Path as MplPath
 from torch import Tensor
 from torchfont import ElementType, Outline
 
+from flowvecfont.common.evaluation import outlines_from_tensors
+
 if TYPE_CHECKING:
     from lightning.pytorch import Trainer
     from matplotlib.axes import Axes
+
+    from flowvecfont.common.nodes import Representation
 
 
 def _finite(*values: float) -> bool:
@@ -97,11 +101,15 @@ class Visualization(Callback):
         self.splits = splits
         self.max_samples = max_samples
         self._log_dir: str | None = None
+        self._representation: Representation = "svg"
         self._test_batches: list[list[dict[str, Tensor]]] = []
 
     def setup(self, trainer: Trainer, pl_module: LightningModule, stage: str) -> None:
-        del pl_module, stage
+        del stage
         self._log_dir = trainer.log_dir
+        self._representation = cast(
+            "Representation", getattr(pl_module, "representation", "svg")
+        )
 
     @staticmethod
     def _prepare(
@@ -134,18 +142,20 @@ class Visualization(Callback):
         directory = Path(self._log_dir) / "visualizations" / split
         directory.mkdir(parents=True, exist_ok=True)
         count = min(self.max_samples, outputs["target_types"].size(0))
+        target_outlines = outlines_from_tensors(
+            outputs["target_types"][:count],
+            outputs["target_coords"][:count],
+            representation=self._representation,
+            enforce_g1=False,
+        )
+        prediction_outlines = outlines_from_tensors(
+            outputs["prediction_types"][:count],
+            outputs["prediction_coords"][:count],
+            representation=self._representation,
+        )
         for index in range(count):
-            target = _outline_path(
-                Outline(
-                    outputs["target_types"][index], outputs["target_coords"][index]
-                ),
-            )
-            prediction = _outline_path(
-                Outline(
-                    outputs["prediction_types"][index],
-                    outputs["prediction_coords"][index],
-                ),
-            )
+            target = _outline_path(target_outlines[index])
+            prediction = _outline_path(prediction_outlines[index])
             with sns.axes_style("white"):
                 figure, ax = plt.subplots(figsize=(2.0, 2.0))
             draw_reconstruction(ax, target, prediction)

@@ -14,6 +14,14 @@ from flowvecfont.common.visualization import Visualization
 from flowvecfont.flow.cls.data import TEST_SPLITS, GoogleFontsDataModule
 from flowvecfont.flow.cls.lit_module import LitFlow
 
+_FIT_RESUME_OVERRIDE_KEYS = (
+    "align_loss_weight",
+    "align_min_t",
+    "align_huber_beta",
+    "align_sigma_floor",
+    "lr",
+)
+
 
 class FlowCLI(LightningCLI):
     def add_arguments_to_parser(self, parser: LightningArgumentParser) -> None:
@@ -27,6 +35,24 @@ class FlowCLI(LightningCLI):
             "model.num_characters",
             apply_on="instantiate",
         )
+
+    def _parse_ckpt_path(self) -> None:
+        """Preserve configured loss/LR knobs when resuming ``fit`` from a checkpoint."""
+        subcommand = self.config.get("subcommand")
+        preserved: dict[str, object] = {}
+        if subcommand == "fit":
+            model_cfg = self.config[subcommand].get("model")
+            if model_cfg is not None:
+                preserved = {
+                    key: getattr(model_cfg, key)
+                    for key in _FIT_RESUME_OVERRIDE_KEYS
+                    if hasattr(model_cfg, key)
+                }
+        super()._parse_ckpt_path()
+        if preserved and subcommand == "fit":
+            model_cfg = self.config[subcommand].model
+            for key, value in preserved.items():
+                setattr(model_cfg, key, value)
 
     def after_instantiate_classes(self) -> None:
         for logger in self.trainer.loggers:
@@ -43,6 +69,8 @@ def main() -> None:
         trainer_defaults={
             "max_steps": 1_000_000,
             "precision": "bf16-mixed",
+            "val_check_interval": 2_000,
+            "check_val_every_n_epoch": None,
             "logger": [
                 {
                     "class_path": "lightning.pytorch.loggers.CSVLogger",

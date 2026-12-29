@@ -18,6 +18,7 @@ from flowvecfont.vae.lit_module import LitVAE
 class VAECLI(LightningCLI):
     def add_arguments_to_parser(self, parser: LightningArgumentParser) -> None:
         parser.link_arguments("data.max_len", "model.max_len")
+        parser.link_arguments("data.representation", "model.representation")
 
     def after_instantiate_classes(self) -> None:
         for logger in self.trainer.loggers:

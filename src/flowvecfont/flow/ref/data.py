@@ -1,6 +1,7 @@
 from bisect import bisect_left
 from functools import partial
 from itertools import pairwise
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast, overload
 
 import torch
@@ -17,11 +18,12 @@ from torchfont import transforms as T
 from torchfont.datasets import CodepointDataset
 
 from flowvecfont.common.data import (
-    PATTERNS,
     TEST_SPLITS,
     DropCondition,
+    build_patterns,
     split_indices,
 )
+from flowvecfont.common.dataset_constants import resolve_codepoints
 from flowvecfont.vae.data import get_transform as get_vae_transform
 
 if TYPE_CHECKING:
@@ -309,6 +311,11 @@ class GoogleFontsDataModule(LightningDataModule):
         test_split: float = 0.01,
         seed: int = 37414078,
         uncond_prob: float = 0.1,
+        families: Sequence[str] | str | None = None,
+        families_file: str | Path | None = None,
+        codepoints: str | Sequence[int] | None = None,
+        *,
+        clean_google_fonts: bool = True,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -317,7 +324,19 @@ class GoogleFontsDataModule(LightningDataModule):
         self.batch_size = batch_size
         self.num_workers = num_workers
 
-        dataset = CodepointDataset(root=root, max_length=max_len, patterns=PATTERNS)
+        patterns = build_patterns(
+            families,
+            families_file=families_file,
+            root=root,
+            clean_google_fonts=clean_google_fonts,
+        )
+        resolved_codepoints = resolve_codepoints(codepoints)
+        dataset = CodepointDataset(
+            root=root,
+            codepoints=resolved_codepoints,
+            max_length=max_len,
+            patterns=patterns,
+        )
 
         self.font_classes = dataset.font_classes
         self.character_classes = dataset.character_classes

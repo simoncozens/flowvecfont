@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from torch.nn import functional as F
 from torchfont import ElementType
 
 if TYPE_CHECKING:
     from torchfont import Outline
+
+    from flowvecfont.common.nodes import NodeOutline
 
 _ON_CURVE_TYPES = frozenset(
     {
@@ -166,6 +168,49 @@ def extract_alignment_groups(
     )
 
 
+def extract_node_alignment_groups(
+    nodes: NodeOutline,
+    *,
+    slant_deg: float | None = 0.0,
+    tol: float = DEFAULT_ALIGNMENT_TOL,
+    max_len: int | None = None,
+) -> AlignmentGroups:
+    """Find on-curve node index groups sharing deslanted X' or Y coordinates."""
+    from flowvecfont.common.nodes import NodeType  # noqa: PLC0415
+
+    tan_theta = slant_to_tan_theta(slant_deg)
+    types_list = nodes.types.tolist()
+    coords_list = nodes.coords.tolist()
+    limit = len(types_list) if max_len is None else min(len(types_list), max_len)
+
+    x_items: list[tuple[float, int]] = []
+    y_items: list[tuple[float, int]] = []
+
+    for idx in range(limit):
+        ntype = NodeType(types_list[idx])
+        if ntype is NodeType.END:
+            break
+        if ntype not in {
+            NodeType.CORNER_LINE,
+            NodeType.CORNER_CURVE,
+            NodeType.SMOOTH_LINE,
+            NodeType.SMOOTH_CURVE,
+        }:
+            continue
+        x = float(coords_list[idx][0])
+        y = float(coords_list[idx][1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        x_items.append((x - y * tan_theta, idx))
+        y_items.append((y, idx))
+
+    return AlignmentGroups(
+        x_groups=_cluster_1d(x_items, tol=tol),
+        y_groups=_cluster_1d(y_items, tol=tol),
+        tan_theta=tan_theta,
+    )
+
+
 def encode_alignment_groups(
     groups: AlignmentGroups,
     max_len: int,
@@ -233,6 +278,7 @@ def alignment_loss(
     sample_mask: Tensor | None = None,
     huber_beta: float = DEFAULT_ALIGN_HUBER_BETA,
     sigma_floor: float = DEFAULT_ALIGN_SIGMA_FLOOR,
+    xy_offset: int = 4,
 ) -> Tensor:
     """Compute per-point normalized Huber alignment loss on deslanted X' and Y coords.
 
@@ -244,10 +290,12 @@ def alignment_loss(
     SmoothL1 (``huber_beta``; pure L1 if ``0``), averages across each glyph's
     aligned point memberships (preventing high-point-count decorative glyphs from
     dominating), and averages across active samples with at least one group.
+    ``xy_offset`` selects the on-curve ``(x, y)`` channel start (``4`` for SVG
+    outlines, ``0`` for cyclic node outlines).
     """
     coords_f = pred_coords.float()
-    x = coords_f[:, :, 4]
-    y = coords_f[:, :, 5]
+    x = coords_f[:, :, xy_offset]
+    y = coords_f[:, :, xy_offset + 1]
     tan_t = tan_thetas.to(device=coords_f.device, dtype=coords_f.dtype).unsqueeze(1)
     x_prime = x - y * tan_t
 
@@ -278,6 +326,75 @@ def alignment_loss(
     mask_f = active.to(dtype=per_sample.dtype)
     denom = mask_f.sum().clamp_min(1.0)
     return (per_sample * mask_f).sum() / denom
+
+
+def compute_flow_alignment_loss(
+    vae_decoder: nn.Module,
+    noisy_data: Tensor,
+    sigma: Tensor,
+    predicted_velocity: Tensor,
+    target_types: Tensor,
+    cond_valid_mask: Tensor,
+    x_group_ids: Tensor,
+    y_group_ids: Tensor,
+    tan_thetas: Tensor,
+    *,
+    align_min_t: float,
+    huber_beta: float = DEFAULT_ALIGN_HUBER_BETA,
+    sigma_floor: float = DEFAULT_ALIGN_SIGMA_FLOOR,
+    compile_model: bool = False,
+    representation: Literal["svg", "node"] = "svg",
+) -> Tensor:
+    """Decode low-noise flow predictions through a frozen VAE and score alignment.
+
+    Shared across CLS and STR flow modules. When ``compile_model=True`` the full
+    batch is decoded to keep shapes static for CUDA graphs.
+    """
+    max_sigma = 1.0 - align_min_t
+    sigma_flat = sigma.flatten()
+    align_mask = (sigma_flat <= max_sigma) & cond_valid_mask
+    if not align_mask.any():
+        return predicted_velocity.new_zeros((), dtype=torch.float32)
+
+    xy_offset = 0 if representation == "node" else 4
+    z0_hat = noisy_data - sigma.to(noisy_data.dtype) * predicted_velocity
+    if compile_model:
+        decoded_logits, decoded_coords = vae_decoder(z0_hat)
+        with torch.no_grad():
+            pred_types = decoded_logits.argmax(dim=-1)
+            aligned_pos = (x_group_ids > 0) | (y_group_ids > 0)
+            type_ok = ((pred_types == target_types) | ~aligned_pos).all(dim=1)
+        return alignment_loss(
+            decoded_coords,
+            x_group_ids,
+            y_group_ids,
+            tan_thetas,
+            sigma=sigma_flat,
+            sample_mask=align_mask & type_ok,
+            huber_beta=huber_beta,
+            sigma_floor=sigma_floor,
+            xy_offset=xy_offset,
+        )
+
+    active = align_mask.nonzero().flatten()
+    decoded_logits, decoded_coords = vae_decoder(z0_hat[active])
+    active_xg = x_group_ids[active]
+    active_yg = y_group_ids[active]
+    with torch.no_grad():
+        pred_types = decoded_logits.argmax(dim=-1)
+        aligned_pos = (active_xg > 0) | (active_yg > 0)
+        type_ok = ((pred_types == target_types[active]) | ~aligned_pos).all(dim=1)
+    return alignment_loss(
+        decoded_coords,
+        active_xg,
+        active_yg,
+        tan_thetas[active],
+        sigma=sigma_flat[active],
+        sample_mask=type_ok,
+        huber_beta=huber_beta,
+        sigma_floor=sigma_floor,
+        xy_offset=xy_offset,
+    )
 
 
 def measure_alignment_gap(
@@ -541,8 +658,10 @@ __all__ = [
     "AlignmentGroups",
     "AxisDriftStats",
     "alignment_loss",
+    "compute_flow_alignment_loss",
     "encode_alignment_groups",
     "extract_alignment_groups",
+    "extract_node_alignment_groups",
     "measure_alignment_gap",
     "measure_axis_segment_drift",
     "measure_matched_alignment_gap",

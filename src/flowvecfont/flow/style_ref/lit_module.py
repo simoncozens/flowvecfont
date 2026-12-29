@@ -1,6 +1,6 @@
 import ast
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import torch
 from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
@@ -13,7 +13,7 @@ from torch.optim import AdamW
 from flowvecfont.common.alignment import (
     DEFAULT_ALIGN_HUBER_BETA,
     DEFAULT_ALIGN_SIGMA_FLOOR,
-    alignment_loss,
+    compute_flow_alignment_loss,
 )
 from flowvecfont.common.evaluation import (
     _outlines,
@@ -30,7 +30,7 @@ class LitFlow(LightningModule):
     def __init__(
         self,
         *,
-        vae_checkpoint: str | Path | dict[str, int] | None = None,
+        vae_checkpoint: str | Path | dict[str, Any] | None = None,
         d_model: int,
         nhead: int,
         dim_feedforward: int,
@@ -149,47 +149,21 @@ class LitFlow(LightningModule):
         y_group_ids: Tensor,
         tan_thetas: Tensor,
     ) -> Tensor:
-        max_sigma = 1.0 - self.align_min_t
-        sigma_flat = sigma.flatten()
-        align_mask = (sigma_flat <= max_sigma) & (char_ids >= 0)
-        if not align_mask.any():
-            return predicted_velocity.new_zeros((), dtype=torch.float32)
-
-        z0_hat = noisy_data - sigma.to(noisy_data.dtype) * predicted_velocity
-        if self.compile_model:
-            decoded_logits, decoded_coords = self.vae.decoder(z0_hat)
-            with torch.no_grad():
-                pred_types = decoded_logits.argmax(dim=-1)
-                aligned_pos = (x_group_ids > 0) | (y_group_ids > 0)
-                type_ok = ((pred_types == target_types) | ~aligned_pos).all(dim=1)
-            return alignment_loss(
-                decoded_coords,
-                x_group_ids,
-                y_group_ids,
-                tan_thetas,
-                sigma=sigma_flat,
-                sample_mask=align_mask & type_ok,
-                huber_beta=self.align_huber_beta,
-                sigma_floor=self.align_sigma_floor,
-            )
-
-        active = align_mask.nonzero().flatten()
-        decoded_logits, decoded_coords = self.vae.decoder(z0_hat[active])
-        active_xg = x_group_ids[active]
-        active_yg = y_group_ids[active]
-        with torch.no_grad():
-            pred_types = decoded_logits.argmax(dim=-1)
-            aligned_pos = (active_xg > 0) | (active_yg > 0)
-            type_ok = ((pred_types == target_types[active]) | ~aligned_pos).all(dim=1)
-        return alignment_loss(
-            decoded_coords,
-            active_xg,
-            active_yg,
-            tan_thetas[active],
-            sigma=sigma_flat[active],
-            sample_mask=type_ok,
+        return compute_flow_alignment_loss(
+            self.vae.decoder,
+            noisy_data,
+            sigma,
+            predicted_velocity,
+            target_types,
+            char_ids >= 0,
+            x_group_ids,
+            y_group_ids,
+            tan_thetas,
+            align_min_t=self.align_min_t,
             huber_beta=self.align_huber_beta,
             sigma_floor=self.align_sigma_floor,
+            compile_model=self.compile_model,
+            representation=self.vae.representation,
         )
 
     def _shared_step(

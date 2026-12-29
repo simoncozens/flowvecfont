@@ -1,4 +1,3 @@
-import dataclasses
 import unicodedata
 from bisect import bisect_left
 from collections.abc import Callable, Sequence
@@ -19,15 +18,14 @@ from torchfont import (
 )
 from torchfont import transforms as T
 from torchfont.datasets import CodepointDataset
-from torchfont.transforms import functional as tf
 
 from flowvecfont.common.alignment import (
     DEFAULT_ALIGNMENT_TOL,
     encode_alignment_groups,
     extract_alignment_groups,
-    scaled_slant_deg,
 )
 from flowvecfont.common.data import (
+    AlignmentPreservingAffine,
     DropCondition,
     build_patterns,
     split_indices,
@@ -83,88 +81,6 @@ type ReferenceData = tuple[
     CodepointData[Outline], tuple[CodepointData[Outline] | None, ...]
 ]
 type ReferenceBatch = tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]
-
-
-class AlignmentPreservingAffine(nn.Module):
-    """Apply shared random scale and translation while preserving X'/Y alignments.
-
-    Updates ``CodepointData.slant`` under anisotropic scaling so deslanted
-    italic coordinates ``x' = x - y * tan(theta)`` remain exact.
-    """
-
-    def __init__(
-        self,
-        *,
-        scale_x: tuple[float, float] = (0.85, 1.15),
-        scale_y: tuple[float, float] = (0.85, 1.15),
-        translate: tuple[float, float] = (0.05, 0.05),
-        p_scale: float = 0.5,
-        p_translate: float = 0.8,
-    ) -> None:
-        super().__init__()
-        self.scale_x = scale_x
-        self.scale_y = scale_y
-        self.translate = translate
-        self.p_scale = p_scale
-        self.p_translate = p_translate
-
-    def _sample_params(self) -> tuple[float, float, float, float]:
-        sx = 1.0
-        sy = 1.0
-        if torch.rand(()).item() < self.p_scale:
-            sx = (
-                self.scale_x[0]
-                + (self.scale_x[1] - self.scale_x[0]) * torch.rand(()).item()
-            )
-            sy = (
-                self.scale_y[0]
-                + (self.scale_y[1] - self.scale_y[0]) * torch.rand(()).item()
-            )
-        tx = 0.0
-        ty = 0.0
-        if torch.rand(()).item() < self.p_translate:
-            tx = (2.0 * torch.rand(()).item() - 1.0) * self.translate[0]
-            ty = (2.0 * torch.rand(()).item() - 1.0) * self.translate[1]
-        return sx, sy, tx, ty
-
-    @staticmethod
-    def _apply_one(
-        sample: CodepointData[Outline],
-        sx: float,
-        sy: float,
-        tx: float,
-        ty: float,
-    ) -> CodepointData[Outline]:
-        outline = sample.data
-        if sx != 1.0 or sy != 1.0:
-            outline = tf.scale(outline, (sx, sy))
-        if tx != 0.0 or ty != 0.0:
-            outline = tf.affine(
-                outline, angle=0.0, translate=(tx, ty), scale=1.0, shear=0.0
-            )
-        new_slant = (
-            scaled_slant_deg(sample.slant, sx, sy)
-            if (sx != 1.0 or sy != 1.0)
-            else sample.slant
-        )
-        return dataclasses.replace(sample, data=outline, slant=new_slant)
-
-    def forward(  # ty: ignore[invalid-mutable-override]
-        self,
-        target: CodepointData[Outline],
-        style_refs: tuple[CodepointData[Outline], ...] | None = None,
-    ) -> (
-        CodepointData[Outline]
-        | tuple[CodepointData[Outline], tuple[CodepointData[Outline], ...]]
-    ):
-        sx, sy, tx, ty = self._sample_params()
-        new_target = self._apply_one(target, sx, sy, tx, ty)
-        if style_refs is None:
-            return new_target
-        new_refs = tuple(
-            self._apply_one(ref, sx, sy, tx, ty) for ref in style_refs
-        )
-        return new_target, new_refs
 
 
 class ReferenceTransform(nn.Module):
@@ -461,6 +377,8 @@ class GoogleFontsDataModule(LightningDataModule):
             default_ref_codepoints
         ),
         alignment_tol: float = DEFAULT_ALIGNMENT_TOL,
+        *,
+        clean_google_fonts: bool = True,
     ) -> None:
         super().__init__()
         self.save_hyperparameters(ignore=["ref_codepoints_fn"])
@@ -470,7 +388,12 @@ class GoogleFontsDataModule(LightningDataModule):
         self.num_workers = num_workers
         self.alignment_tol = alignment_tol
 
-        patterns = build_patterns(families, families_file=families_file)
+        patterns = build_patterns(
+            families,
+            families_file=families_file,
+            root=root,
+            clean_google_fonts=clean_google_fonts,
+        )
         resolved_codepoints = resolve_codepoints(codepoints)
 
         dataset = CodepointDataset(

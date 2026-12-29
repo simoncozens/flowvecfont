@@ -23,7 +23,11 @@ from torchfont.datasets import CodepointDataset
 
 from flowvecfont.common.data import build_patterns, split_indices
 from flowvecfont.common.dataset_constants import resolve_codepoints
-from flowvecfont.common.evaluation import _outlines, _sample_outline, chamfer_distance
+from flowvecfont.common.evaluation import (
+    _sample_outline,
+    chamfer_distance,
+    outlines_from_tensors,
+)
 from flowvecfont.flow.cls.lit_module import LitFlow as ClsLitFlow
 from flowvecfont.flow.style_ref.data import (
     _DEFAULT_NUM_CURATED_REFS,
@@ -36,6 +40,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from fontTools.pens.basePen import AbstractPen
+
+    from flowvecfont.common.nodes import Representation
 
 type Mode = Literal["cls", "str"]
 type FontFilter = Literal["all", "missing", "present", "seen", "unseen"]
@@ -99,6 +105,7 @@ class _ExportContext:
     dataset: CodepointDataset
     eval_transform: Any
     mode: Mode
+    representation: Representation
     codepoint: int
     glyph_name: str
     svg_root: Path
@@ -519,9 +526,12 @@ def _prepare_generation_dataset(
     )
 
     codepoints = dataset_hparams.get("codepoints")
+    clean_google_fonts = bool(dataset_hparams.get("clean_google_fonts", False))
     patterns = build_patterns(
         dataset_hparams.get("families"),
         families_file=dataset_hparams.get("families_file"),
+        root=fonts_root,
+        clean_google_fonts=clean_google_fonts,
     )
     LOGGER.info(
         "Loading CodepointDataset from %s (max_len=%d, codepoints=%s)...",
@@ -812,7 +822,11 @@ def _export_batch(
     logits: Tensor,
     predicted_coords: Tensor,
 ) -> tuple[list[dict[str, object]], int, list[float]]:
-    pred_outlines = _outlines(logits.argmax(-1), predicted_coords)
+    pred_outlines = outlines_from_tensors(
+        logits.argmax(-1),
+        predicted_coords,
+        representation=ctx.representation,
+    )
     rows: list[dict[str, object]] = []
     valid_count = 0
     chamfer_values: list[float] = []
@@ -1131,11 +1145,17 @@ def generate_glyphs(
     )
 
     model = _load_model(checkpoint_path, resolved_mode, device)
+    representation = cast(
+        "Representation", getattr(model, "representation", "svg")
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     ctx = _ExportContext(
         dataset=dataset,
-        eval_transform=get_vae_transform("eval", max_len),
+        eval_transform=get_vae_transform(
+            "eval", max_len, representation=representation
+        ),
         mode=resolved_mode,
+        representation=representation,
         codepoint=codepoint,
         glyph_name=resolved_glyph_name,
         svg_root=output_dir / "svg",

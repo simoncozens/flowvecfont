@@ -13,6 +13,8 @@ from torchmetrics.image import (
     StructuralSimilarityIndexMeasure,
 )
 
+from flowvecfont.common.nodes import Representation, decode_node_outlines
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from typing import Any
@@ -34,6 +36,18 @@ def _outlines(types: Tensor, coords: Tensor) -> list[Outline]:
         glyph_types, glyph_coords = glyph_types[keep], glyph_coords[keep]
         outlines.append(Outline(glyph_types, glyph_coords))
     return outlines
+
+
+def outlines_from_tensors(
+    types: Tensor,
+    coords: Tensor,
+    *,
+    representation: Representation = "svg",
+    enforce_g1: bool = True,
+) -> list[Outline]:
+    if representation == "node":
+        return decode_node_outlines(types, coords, enforce_g1=enforce_g1)
+    return _outlines(types, coords)
 
 
 def _sample_outline(outline: Outline, num_points: int) -> Tensor:  # noqa: C901
@@ -188,9 +202,21 @@ class Evaluation(Callback):
         logits = result["logits"]
         predicted_coords = result["predicted_coords"]
         target_types, target_coords = result["types"], result["coords"]
+        representation = cast(
+            "Representation", getattr(pl_module, "representation", "svg")
+        )
         images, clouds, failures = _prepare_evaluation(
-            _outlines(logits.argmax(-1), predicted_coords),
-            _outlines(target_types, target_coords),
+            outlines_from_tensors(
+                logits.argmax(-1),
+                predicted_coords,
+                representation=representation,
+            ),
+            outlines_from_tensors(
+                target_types,
+                target_coords,
+                representation=representation,
+                enforce_g1=False,
+            ),
         )
         metrics = self.metrics[dataloader_idx]
         with (

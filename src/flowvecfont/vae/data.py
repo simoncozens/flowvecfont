@@ -14,12 +14,46 @@ from torchfont.datasets import CodepointDataset
 from flowvecfont.common.data import TEST_SPLITS, build_patterns, split_indices
 from flowvecfont.common.dataset_constants import resolve_codepoints
 from flowvecfont.common.geometry import DEFAULT_G1_EXACT_DEG
+from flowvecfont.common.nodes import NodeType, outline_to_nodes
 
 
 def get_transform(
     mode: Literal["train", "eval"],
     max_len: int = 256,
+    *,
+    representation: Literal["svg", "node"] = "svg",
 ) -> T.Compose:
+    if representation == "node":
+        if mode == "eval":
+            return T.Compose(
+                [
+                    T.LoadGlyph(location="default"),
+                    T.RemoveOverlaps(),
+                    T.QuadToCubic(merge_curves=True),
+                    T.NormalizeWinding(),
+                    T.NormalizeSubpathStartPoints(),
+                    T.NormalizeSubpathOrder(),
+                    T.TruncateSubpaths(max_length=max_len),
+                ],
+            )
+        return T.Compose(
+            [
+                T.LoadGlyph(location="random"),
+                T.RemoveOverlaps(),
+                T.QuadToCubic(merge_curves=True),
+                T.RandomApply(T.RandomSubpathDropout(p=0.1), p=0.3),
+                T.RandomApply(T.RandomScale(scale_x=(0.8, 1.2), scale_y=(0.8, 1.2))),
+                T.RandomApply(
+                    T.RandomAffine(degrees=15.0, translate=(0.1, 0.1), shear=10.0),
+                    p=0.8,
+                ),
+                T.NormalizeWinding(),
+                T.NormalizeSubpathStartPoints(),
+                T.NormalizeSubpathOrder(),
+                T.RandomTruncateSubpaths(max_length=max_len),
+            ],
+        )
+
     if mode == "eval":
         return T.Compose(
             [
@@ -83,7 +117,21 @@ def get_transform(
 def _collate_fn(
     batch: Sequence[CodepointData[Outline]],
     max_len: int,
+    representation: Literal["svg", "node"] = "svg",
+    smooth_tol_deg: float = DEFAULT_G1_EXACT_DEG,
 ) -> tuple[Tensor, Tensor]:
+    if representation == "node":
+        types = torch.full((len(batch), max_len), NodeType.PAD.value, dtype=torch.long)
+        coords = torch.zeros((len(batch), max_len, 6), dtype=torch.float32)
+        for i, sample in enumerate(batch):
+            nodes = outline_to_nodes(
+                sample.data, smooth_tol_deg=smooth_tol_deg, max_len=max_len
+            )
+            end = min(nodes.num_elements, max_len)
+            types[i, :end] = nodes.types[:end]
+            coords[i, :end] = nodes.coords[:end]
+        return types, coords
+
     first = batch[0].data
     types = first.types.new_full((len(batch), max_len), ElementType.PAD.value)
     coords = first.coords.new_zeros((len(batch), max_len, first.coords.size(-1)))
@@ -99,8 +147,16 @@ def _collate_fn(
 
 def get_collate_fn(
     max_len: int = 256,
+    *,
+    representation: Literal["svg", "node"] = "svg",
+    smooth_tol_deg: float = DEFAULT_G1_EXACT_DEG,
 ) -> Callable[[Sequence[CodepointData[Outline]]], tuple[Tensor, Tensor]]:
-    return partial(_collate_fn, max_len=max_len)
+    return partial(
+        _collate_fn,
+        max_len=max_len,
+        representation=representation,
+        smooth_tol_deg=smooth_tol_deg,
+    )
 
 
 class GoogleFontsDataModule(LightningDataModule):
@@ -115,6 +171,8 @@ class GoogleFontsDataModule(LightningDataModule):
         font_test_split: float = 0.05,
         char_test_split: float = 0.05,
         seed: int = 37414078,
+        representation: Literal["svg", "node"] = "svg",
+        smooth_tol_deg: float = DEFAULT_G1_EXACT_DEG,
         families: Sequence[str] | str | None = None,
         families_file: str | Path | None = None,
         codepoints: str | Sequence[int] | None = None,
@@ -127,6 +185,8 @@ class GoogleFontsDataModule(LightningDataModule):
         self.max_len = max_len
         self.batch_size = batch_size
         self.num_workers = num_workers
+        self.representation = representation
+        self.smooth_tol_deg = smooth_tol_deg
 
         patterns = build_patterns(
             families,
@@ -141,14 +201,14 @@ class GoogleFontsDataModule(LightningDataModule):
             codepoints=resolved_codepoints,
             max_length=max_len,
             patterns=patterns,
-            transform=get_transform("train", max_len),
+            transform=get_transform("train", max_len, representation=representation),
         )
         eval_full = CodepointDataset(
             root=root,
             codepoints=resolved_codepoints,
             max_length=max_len,
             patterns=patterns,
-            transform=get_transform("eval", max_len),
+            transform=get_transform("eval", max_len, representation=representation),
         )
 
         splits = split_indices(
@@ -186,7 +246,11 @@ class GoogleFontsDataModule(LightningDataModule):
             num_workers=self.num_workers,
             pin_memory=True,
             persistent_workers=self.num_workers > 0,
-            collate_fn=get_collate_fn(self.max_len),
+            collate_fn=get_collate_fn(
+                self.max_len,
+                representation=self.representation,
+                smooth_tol_deg=self.smooth_tol_deg,
+            ),
         )
 
     def train_dataloader(self) -> DataLoader:

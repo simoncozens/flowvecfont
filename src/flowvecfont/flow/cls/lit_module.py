@@ -1,5 +1,6 @@
+import ast
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import torch
 from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
@@ -9,7 +10,17 @@ from lightning.pytorch import LightningModule
 from torch import Tensor
 from torch.optim import AdamW
 
-from flowvecfont.flow.cls.data import TEST_SPLITS
+from flowvecfont.common.alignment import (
+    DEFAULT_ALIGN_HUBER_BETA,
+    DEFAULT_ALIGN_SIGMA_FLOOR,
+    compute_flow_alignment_loss,
+)
+from flowvecfont.common.evaluation import (
+    _prepare_evaluation,
+    chamfer_distance,
+    outlines_from_tensors,
+)
+from flowvecfont.flow.cls.data import TEST_SPLITS, ClsBatch
 from flowvecfont.flow.cls.model import Flow
 from flowvecfont.vae.lit_module import LitVAE
 from flowvecfont.vae.model import VAE
@@ -19,7 +30,7 @@ class LitFlow(LightningModule):
     def __init__(
         self,
         *,
-        vae_checkpoint: str | Path | dict[str, int] | None = None,
+        vae_checkpoint: str | Path | dict[str, Any] | None = None,
         d_model: int,
         nhead: int,
         dim_feedforward: int,
@@ -30,12 +41,33 @@ class LitFlow(LightningModule):
         compile_model: bool = True,
         compile_mode: str = "max-autotune",
         num_train_timesteps: int = 1000,
+        align_loss_weight: float = 0.0,
+        align_min_t: float = 0.80,
+        align_huber_beta: float = DEFAULT_ALIGN_HUBER_BETA,
+        align_sigma_floor: float = DEFAULT_ALIGN_SIGMA_FLOOR,
     ) -> None:
         super().__init__()
         if vae_checkpoint is None:
             msg = "vae_checkpoint is required unless loading from a checkpoint"
             raise ValueError(msg)
+        if not 0.0 <= align_min_t <= 1.0:
+            msg = f"align_min_t must be in [0, 1], got {align_min_t}"
+            raise ValueError(msg)
+        if align_loss_weight < 0.0:
+            msg = f"align_loss_weight must be non-negative, got {align_loss_weight}"
+            raise ValueError(msg)
+        if align_huber_beta < 0.0:
+            msg = f"align_huber_beta must be non-negative, got {align_huber_beta}"
+            raise ValueError(msg)
+        if align_sigma_floor <= 0.0:
+            msg = f"align_sigma_floor must be positive, got {align_sigma_floor}"
+            raise ValueError(msg)
         self.save_hyperparameters(ignore=["compile_model", "compile_mode"])
+        if isinstance(vae_checkpoint, str) and vae_checkpoint.lstrip().startswith("{"):
+            parsed = ast.literal_eval(vae_checkpoint)
+            if isinstance(parsed, dict):
+                vae_checkpoint = parsed
+                self.save_hyperparameters({"vae_checkpoint": vae_checkpoint})
         if isinstance(vae_checkpoint, dict):
             self.vae = VAE(**vae_checkpoint)
         else:
@@ -53,10 +85,12 @@ class LitFlow(LightningModule):
                         "max_len": self.vae.max_len,
                         "num_latent_tokens": self.vae.num_latent_tokens,
                         "latent_dim": self.vae.latent_dim,
+                        "representation": self.vae.representation,
                     },
                 },
             )
 
+        self.representation = self.vae.representation
         self.vae.requires_grad_(requires_grad=False)
         self.vae.eval()
 
@@ -76,12 +110,26 @@ class LitFlow(LightningModule):
         self.lr = lr
         self.compile_model = compile_model
         self.num_train_timesteps = num_train_timesteps
+        self.align_loss_weight = align_loss_weight
+        self.align_min_t = align_min_t
+        self.align_huber_beta = align_huber_beta
+        self.align_sigma_floor = align_sigma_floor
 
         if self.compile_model:
             torch.compiler.config.force_cudagraph_gc = True
             self.vae.encoder.compile(fullgraph=True, mode=compile_mode)
             self.vae.decoder.compile(fullgraph=True, mode=compile_mode)
             self.model.compile(fullgraph=True, mode=compile_mode)
+
+    def on_fit_start(self) -> None:
+        dm = getattr(self.trainer, "datamodule", None)
+        dm_rep = getattr(dm, "representation", None)
+        if dm_rep is not None and dm_rep != self.representation:
+            msg = (
+                f"Representation mismatch: VAE uses {self.representation!r} "
+                f"but DataModule uses {dm_rep!r}"
+            )
+            raise ValueError(msg)
 
     def train(self, mode: bool = True) -> LitFlow:  # noqa: FBT001, FBT002
         super().train(mode)
@@ -93,10 +141,45 @@ class LitFlow(LightningModule):
     ) -> Tensor:
         return self.model(sample, timestep, font_ids, char_ids)
 
-    def _shared_step(
-        self, batch: tuple[Tensor, Tensor, Tensor, Tensor], stage: str
+    def _compute_alignment_loss(
+        self,
+        noisy_data: Tensor,
+        sigma: Tensor,
+        predicted_velocity: Tensor,
+        target_types: Tensor,
+        cond_valid: Tensor,
+        x_group_ids: Tensor,
+        y_group_ids: Tensor,
+        tan_thetas: Tensor,
     ) -> Tensor:
-        types, coords, font_ids, char_ids = batch
+        return compute_flow_alignment_loss(
+            self.vae.decoder,
+            noisy_data,
+            sigma,
+            predicted_velocity,
+            target_types,
+            cond_valid,
+            x_group_ids,
+            y_group_ids,
+            tan_thetas,
+            align_min_t=self.align_min_t,
+            huber_beta=self.align_huber_beta,
+            sigma_floor=self.align_sigma_floor,
+            compile_model=self.compile_model,
+            representation=self.representation,
+        )
+
+    def _shared_step(
+        self,
+        batch: ClsBatch | tuple[Tensor, Tensor, Tensor, Tensor],
+        stage: str,
+    ) -> Tensor:
+        types, coords, raw_font_ids, raw_char_ids = (
+            batch[0],
+            batch[1],
+            batch[2],
+            batch[3],
+        )
         with torch.no_grad():
             mu, logvar = self.vae.encoder(types, coords)
             data = self.vae.sample_posterior(mu, logvar)
@@ -105,33 +188,66 @@ class LitFlow(LightningModule):
         sigma = torch.rand(data.size(0), 1, 1, device=data.device)
         noisy_data = torch.lerp(data, noise, sigma.to(data.dtype))
 
-        font_ids = font_ids.masked_fill(font_ids < 0, self.model.num_fonts)
-        char_ids = char_ids.masked_fill(char_ids < 0, self.model.num_characters)
+        cond_valid = (raw_font_ids >= 0) & (raw_char_ids >= 0)
+        font_ids = raw_font_ids.masked_fill(raw_font_ids < 0, self.model.num_fonts)
+        char_ids = raw_char_ids.masked_fill(raw_char_ids < 0, self.model.num_characters)
 
         predicted_velocity = self(
             noisy_data, sigma.flatten() * self.num_train_timesteps, font_ids, char_ids
         )
-        loss = torch.nn.functional.mse_loss(predicted_velocity, noise - data)
+        flow_loss = torch.nn.functional.mse_loss(predicted_velocity, noise - data)
+        if self.align_loss_weight > 0.0 and len(batch) == 7:  # noqa: PLR2004
+            x_group_ids, y_group_ids, tan_thetas = batch[4], batch[5], batch[6]
+            align_loss = self._compute_alignment_loss(
+                noisy_data,
+                sigma,
+                predicted_velocity,
+                types,
+                cond_valid,
+                x_group_ids,
+                y_group_ids,
+                tan_thetas,
+            )
+            loss = flow_loss + self.align_loss_weight * align_loss
+        else:
+            align_loss = flow_loss.new_zeros(())
+            loss = flow_loss
+
+        sync_dist = stage != "train"
         self.log(
             f"{stage}/loss",
             loss,
             prog_bar=True,
-            sync_dist=stage != "train",
+            sync_dist=sync_dist,
+            add_dataloader_idx=False,
+        )
+        self.log_dict(
+            {f"{stage}/flow_loss": flow_loss, f"{stage}/align_loss": align_loss},
+            sync_dist=sync_dist,
             add_dataloader_idx=False,
         )
         return loss
 
     def on_train_batch_start(
         self,
-        batch: tuple[Tensor, Tensor, Tensor, Tensor],  # noqa: ARG002
+        batch: ClsBatch | tuple[Tensor, Tensor, Tensor, Tensor],  # noqa: ARG002
         batch_idx: int,  # noqa: ARG002
+    ) -> None:
+        if self.compile_model:
+            torch.compiler.cudagraph_mark_step_begin()
+
+    def on_validation_batch_start(
+        self,
+        batch: ClsBatch | tuple[Tensor, Tensor, Tensor, Tensor],  # noqa: ARG002
+        batch_idx: int,  # noqa: ARG002
+        dataloader_idx: int = 0,  # noqa: ARG002
     ) -> None:
         if self.compile_model:
             torch.compiler.cudagraph_mark_step_begin()
 
     def on_test_batch_start(
         self,
-        batch: tuple[Tensor, Tensor, Tensor, Tensor],  # noqa: ARG002
+        batch: ClsBatch | tuple[Tensor, Tensor, Tensor, Tensor],  # noqa: ARG002
         batch_idx: int,  # noqa: ARG002
         dataloader_idx: int = 0,  # noqa: ARG002
     ) -> None:
@@ -140,19 +256,70 @@ class LitFlow(LightningModule):
 
     def training_step(
         self,
-        batch: tuple[Tensor, Tensor, Tensor, Tensor],
+        batch: ClsBatch | tuple[Tensor, Tensor, Tensor, Tensor],
         batch_idx: int,  # noqa: ARG002
     ) -> Tensor:
         return self._shared_step(batch, "train")
 
+    def validation_step(
+        self,
+        batch: ClsBatch | tuple[Tensor, Tensor, Tensor, Tensor],
+        batch_idx: int,
+    ) -> dict[str, Tensor] | None:
+        self._shared_step(batch, "val")
+        if batch_idx != 0:
+            return None
+
+        types, coords, font_ids, char_ids = batch[0], batch[1], batch[2], batch[3]
+        generator = torch.Generator(device=self.device).manual_seed(0)
+        logits, predicted_coords = self.sample(
+            font_ids, char_ids, generator=generator
+        )
+        images, clouds, failures = _prepare_evaluation(
+            outlines_from_tensors(
+                logits.argmax(-1),
+                predicted_coords,
+                representation=self.representation,
+            ),
+            outlines_from_tensors(
+                types,
+                coords,
+                representation=self.representation,
+                enforce_g1=False,
+            ),
+        )
+        metrics: dict[str, Tensor] = {}
+        if failures.numel():
+            metrics["val/evaluation_failure_rate"] = failures.to(
+                device=self.device, dtype=torch.float32
+            ).mean()
+        if images.size(0):
+            prediction, target = images.to(self.device).unbind(1)
+            predicted_points, target_points = clouds.to(self.device).unbind(1)
+            metrics["val/chamfer_distance"] = chamfer_distance(
+                predicted_points, target_points
+            ).mean()
+            metrics["val/l1"] = (
+                prediction.float() / 255.0 - target.float() / 255.0
+            ).abs().mean()
+        if metrics:
+            self.log_dict(metrics, sync_dist=True, add_dataloader_idx=False)
+
+        return {
+            "logits": logits,
+            "predicted_coords": predicted_coords,
+            "types": types,
+            "coords": coords,
+        }
+
     def test_step(
         self,
-        batch: tuple[Tensor, Tensor, Tensor, Tensor],
+        batch: ClsBatch | tuple[Tensor, Tensor, Tensor, Tensor],
         batch_idx: int,  # noqa: ARG002
         dataloader_idx: int = 0,
     ) -> dict[str, Tensor]:
         self._shared_step(batch, f"test/{TEST_SPLITS[dataloader_idx]}")
-        types, coords, font_ids, char_ids = batch
+        types, coords, font_ids, char_ids = batch[0], batch[1], batch[2], batch[3]
         logits, predicted_coords = self.sample(font_ids, char_ids)
         return {
             "logits": logits,
@@ -169,8 +336,12 @@ class LitFlow(LightningModule):
         *,
         num_inference_steps: int = 32,
         guidance_scale: float = 3.0,
+        cfg_min_sigma: float = 0.0,
         generator: torch.Generator | None = None,
     ) -> Tensor:
+        if not 0.0 <= cfg_min_sigma <= 1.0:
+            msg = f"cfg_min_sigma must be in [0, 1], got {cfg_min_sigma}"
+            raise ValueError(msg)
         parameter = next(self.model.parameters())
         device, dtype = parameter.device, parameter.dtype
         font_ids = font_ids.to(device=device, dtype=torch.long)
@@ -186,29 +357,42 @@ class LitFlow(LightningModule):
         )
         self.noise_scheduler.set_timesteps(num_inference_steps, device=device)
 
-        if guidance_scale != 1:
-            null_fonts = torch.full_like(font_ids, self.model.num_fonts)
-            null_chars = torch.full_like(char_ids, self.model.num_characters)
-            font_ids = torch.cat([null_fonts, font_ids])
-            char_ids = torch.cat([null_chars, char_ids])
+        use_cfg_any = guidance_scale != 1.0 and cfg_min_sigma < 1.0
+        cfg_font_ids = (
+            torch.cat([torch.full_like(font_ids, self.model.num_fonts), font_ids])
+            if use_cfg_any
+            else None
+        )
+        cfg_char_ids = (
+            torch.cat([torch.full_like(char_ids, self.model.num_characters), char_ids])
+            if use_cfg_any
+            else None
+        )
 
         was_training = self.model.training
         self.model.eval()
         try:
             for timestep in cast("Tensor", self.noise_scheduler.timesteps):
-                model_input = (
-                    torch.cat([sample, sample]) if guidance_scale != 1 else sample
-                )
-                velocity = self(
-                    model_input,
-                    timestep.expand(model_input.size(0)),
-                    font_ids,
-                    char_ids,
-                )
-                if guidance_scale != 1:
+                sigma = float(timestep.item()) / float(self.num_train_timesteps)
+                apply_cfg = use_cfg_any and sigma >= cfg_min_sigma
+                if apply_cfg:
+                    model_input = torch.cat([sample, sample])
+                    velocity = self(
+                        model_input,
+                        timestep.expand(model_input.size(0)),
+                        cast("Tensor", cfg_font_ids),
+                        cast("Tensor", cfg_char_ids),
+                    )
                     unconditional, conditional = velocity.chunk(2)
                     velocity = unconditional + guidance_scale * (
                         conditional - unconditional
+                    )
+                else:
+                    velocity = self(
+                        sample,
+                        timestep.expand(batch_size),
+                        font_ids,
+                        char_ids,
                     )
                 sample = self.noise_scheduler.step(
                     velocity,
@@ -228,6 +412,7 @@ class LitFlow(LightningModule):
         *,
         num_inference_steps: int = 32,
         guidance_scale: float = 3.0,
+        cfg_min_sigma: float = 0.0,
         generator: torch.Generator | None = None,
     ) -> tuple[Tensor, Tensor]:
         latent = self.sample_latents(
@@ -235,6 +420,7 @@ class LitFlow(LightningModule):
             char_ids,
             num_inference_steps=num_inference_steps,
             guidance_scale=guidance_scale,
+            cfg_min_sigma=cfg_min_sigma,
             generator=generator,
         )
         return self.vae.decoder(latent)
