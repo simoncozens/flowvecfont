@@ -1,7 +1,9 @@
 # Custom settings for this project
 outputs/
 paper/
-lightning_logs/
+lightning_logs*/
+checkpoints/
+
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
