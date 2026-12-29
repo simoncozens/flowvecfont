@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +11,13 @@ from torchfont import CodepointData, ElementType, Outline, _torchfont
 from torchfont.datasets import CodepointDataset
 from torchfont.transforms import LoadGlyph
 
-from flowvecfont.common.data import PATTERNS, build_patterns
+from flowvecfont.common.data import (
+    BANNED_FONTS,
+    CORE_LATIN_NOTO_DIRS,
+    PATTERNS,
+    build_patterns,
+    google_fonts_exclusions,
+)
 from flowvecfont.common.dataset_constants import (
     CAPS_ONLY,
     LATIN_BASIC,
@@ -79,6 +86,165 @@ class TestDatasetFilteringAndStrData(unittest.TestCase):
             json_pats = build_patterns(families_file=json_file)
             self.assertIn("ofl/42dotsans/*.ttf", json_pats)
             self.assertIn("ofl/alegreyasans/*.ttf", json_pats)
+
+    def test_google_fonts_exclusions_synthetic(self) -> None:
+        def _write_dummy_sfnt(path: Path, tables: tuple[bytes, ...]) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            header = struct.pack(">4sHHHH", b"\x00\x01\x00\x00", len(tables), 0, 0, 0)
+            records = b"".join(struct.pack(">4sIII", tag, 0, 0, 0) for tag in tables)
+            path.write_bytes(header + records)
+
+        def _write_meta(
+            family_dir: Path, name: str, primary_script: str | None = None
+        ) -> None:
+            lines = [f'name: "{name}"']
+            if primary_script is not None:
+                lines.append(f'primary_script: "{primary_script}"')
+            (family_dir / "METADATA.pb").write_text("\n".join(lines) + "\n", "utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tags_csv = root / "tags" / "all" / "families.csv"
+            tags_csv.parent.mkdir(parents=True, exist_ok=True)
+            tags_csv.write_text(
+                "Fake Barcode,,/Special use/Barcode,100\n"
+                "Fake Normal,,/Sans/Humanist,80\n",
+                "utf-8",
+            )
+
+            # Should be kept
+            _write_dummy_sfnt(
+                root / "ofl/fakenormal/FakeNormal-Regular.ttf", (b"glyf",)
+            )
+            _write_meta(root / "ofl/fakenormal", "Fake Normal")
+            _write_dummy_sfnt(root / "ofl/notosans/NotoSans[wght].ttf", (b"glyf",))
+            _write_meta(root / "ofl/notosans", "Noto Sans")
+            _write_dummy_sfnt(
+                root / "ofl/mpluscodelatin/MPLUSCodeLatin[wght].ttf", (b"glyf",)
+            )
+            _write_meta(root / "ofl/mpluscodelatin", "M PLUS Code Latin")
+            _write_dummy_sfnt(
+                root / "ofl/sixtyfour/Sixtyfour[BLED,SCAN].ttf", (b"glyf",)
+            )
+            _write_meta(root / "ofl/sixtyfour", "Sixtyfour")
+            _write_dummy_sfnt(
+                root / "ofl/wdxllubrifontsc/WDXLLubrifontSC-Regular.ttf", (b"glyf",)
+            )
+            _write_meta(root / "ofl/wdxllubrifontsc", "WDXL Lubrifont SC", "Hans")
+
+            # Should be excluded
+            _write_dummy_sfnt(
+                root / "ofl/notosansbengali/NotoSansBengali[wght].ttf", (b"glyf",)
+            )
+            _write_meta(root / "ofl/notosansbengali", "Noto Sans Bengali", "Beng")
+            _write_dummy_sfnt(
+                root / "ofl/fakebarcode/FakeBarcode-Regular.ttf", (b"glyf",)
+            )
+            _write_meta(root / "ofl/fakebarcode", "Fake Barcode")
+            _write_dummy_sfnt(
+                root / "ofl/alienblock/AlienBlock-Regular.ttf", (b"glyf",)
+            )
+            _write_meta(root / "ofl/alienblock", "Alien Block")
+            _write_dummy_sfnt(
+                root / "ofl/eduauvicwantguides/EduAUVICWANTGuides[wght].ttf",
+                (b"glyf",),
+            )
+            _write_meta(root / "ofl/eduauvicwantguides", "Edu AU VIC WA NT Guides")
+            _write_dummy_sfnt(
+                root / "ofl/alegreyasc/AlegreyaSC-Regular.ttf", (b"glyf",)
+            )
+            _write_meta(root / "ofl/alegreyasc", "Alegreya SC")
+            _write_dummy_sfnt(
+                root / "ofl/colordemo/ColorDemo[wght].ttf", (b"COLR", b"CPAL")
+            )
+            _write_meta(root / "ofl/colordemo", "Color Demo")
+
+            excl = google_fonts_exclusions(root, require_latin_a=False)
+            self.assertEqual(
+                set(excl),
+                {
+                    "!ofl/alegreyasc/AlegreyaSC-Regular.ttf",
+                    "!ofl/alienblock/AlienBlock-Regular.ttf",
+                    r"!ofl/colordemo/ColorDemo\[wght\].ttf",
+                    r"!ofl/eduauvicwantguides/EduAUVICWANTGuides\[wght\].ttf",
+                    "!ofl/fakebarcode/FakeBarcode-Regular.ttf",
+                    r"!ofl/notosansbengali/NotoSansBengali\[wght\].ttf",
+                },
+            )
+            self.assertEqual(
+                build_patterns(root=root, clean_google_fonts=False), PATTERNS
+            )
+
+    def test_google_fonts_cleanup_on_submodule(self) -> None:
+        if not (_FONTS_ROOT / "ofl/arvo").exists():
+            self.skipTest("Google Fonts submodule not present")
+        patterns = build_patterns(root=_FONTS_ROOT)
+        ds = CodepointDataset(
+            root=str(_FONTS_ROOT),
+            codepoints=LATIN_BASIC,
+            patterns=patterns,
+        )
+        root_resolved = _FONTS_ROOT.resolve()
+        rel_paths = {
+            Path(ref.path).relative_to(root_resolved).as_posix()
+            for ref in ds.font_classes
+        }
+        family_dirs = {Path(p).parts[1] for p in rel_paths}
+
+        # Banned, special-use, guide, small-caps, color, script-Noto, and no-'a'
+        for excluded_dir in (
+            "alienblock",
+            "barrio",
+            "barriecito",
+            "betaniapatmos",
+            "bethellen",
+            "bitcount",
+            "adobeblank",
+            "librebarcode128",
+            "flowblock",
+            "redacted",
+            "linefont",
+            "wavefont",
+            "yarndings12",
+            "notomusic",
+            "notosanssymbols",
+            "notosansbengali",
+            "notosansarabic",
+            "notoserifdevanagari",
+            "notosansjp",
+            "eduauvicwantguides",
+            "playwritearguides",
+            "alegreyasc",
+            "playfairdisplaysc",
+            "bungeecolor",
+            "nabla",
+            "honk",
+            "foldit",
+            "lohitbengali",
+            "khmer",
+        ):
+            self.assertNotIn(excluded_dir, family_dirs)
+
+        for rel in rel_paths:
+            self.assertNotIn("guide", rel.lower())
+            for banned in BANNED_FONTS:
+                self.assertNotIn(banned, rel.lower())
+
+        # Only the 5 core Latin Noto families remain among noto* dirs
+        remaining_noto = {d for d in family_dirs if d.startswith("noto")}
+        self.assertEqual(remaining_noto, CORE_LATIN_NOTO_DIRS)
+
+        # Kept: standard OFL/Apache/UFL families and non-small-caps SC false positives
+        for kept_dir in (
+            "arvo",
+            "ubuntu",
+            "aclonica",
+            "mpluscodelatin",
+            "sixtyfour",
+            "workbench",
+            "wdxllubrifontsc",
+        ):
+            self.assertIn(kept_dir, family_dirs)
 
     def test_family_and_codepoint_filtering_on_google_fonts(self) -> None:
         if not (_FONTS_ROOT / "ofl/arvo").exists():

@@ -1,18 +1,19 @@
+from collections.abc import Callable, Sequence
 from functools import partial
-from typing import TYPE_CHECKING, Literal
+from pathlib import Path
+from typing import Literal
 
+import torch
 from lightning.pytorch import LightningDataModule
+from torch import Tensor
 from torch.utils.data import DataLoader, Dataset, Subset
 from torchfont import CodepointData, ElementType, Outline
 from torchfont import transforms as T
 from torchfont.datasets import CodepointDataset
 
-from flowvecfont.common.data import PATTERNS, TEST_SPLITS, split_indices
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
-
-    from torch import Tensor
+from flowvecfont.common.data import TEST_SPLITS, build_patterns, split_indices
+from flowvecfont.common.dataset_constants import resolve_codepoints
+from flowvecfont.common.geometry import DEFAULT_G1_EXACT_DEG
 
 
 def get_transform(
@@ -114,6 +115,11 @@ class GoogleFontsDataModule(LightningDataModule):
         font_test_split: float = 0.05,
         char_test_split: float = 0.05,
         seed: int = 37414078,
+        families: Sequence[str] | str | None = None,
+        families_file: str | Path | None = None,
+        codepoints: str | Sequence[int] | None = None,
+        *,
+        clean_google_fonts: bool = True,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -122,16 +128,26 @@ class GoogleFontsDataModule(LightningDataModule):
         self.batch_size = batch_size
         self.num_workers = num_workers
 
+        patterns = build_patterns(
+            families,
+            families_file=families_file,
+            root=root,
+            clean_google_fonts=clean_google_fonts,
+        )
+        resolved_codepoints = resolve_codepoints(codepoints)
+
         train_full = CodepointDataset(
             root=root,
+            codepoints=resolved_codepoints,
             max_length=max_len,
-            patterns=PATTERNS,
+            patterns=patterns,
             transform=get_transform("train", max_len),
         )
         eval_full = CodepointDataset(
             root=root,
+            codepoints=resolved_codepoints,
             max_length=max_len,
-            patterns=PATTERNS,
+            patterns=patterns,
             transform=get_transform("eval", max_len),
         )
 
