@@ -3,7 +3,7 @@ from typing import Literal
 import torch
 from lightning.pytorch import LightningModule
 from torch import Tensor, nn
-from torch.optim import AdamW
+from torch.optim import AdamW, Optimizer
 from torchfont.nn import OutlineLoss
 
 from flowvecfont.common.evaluation import (
@@ -12,6 +12,10 @@ from flowvecfont.common.evaluation import (
     outlines_from_tensors,
 )
 from flowvecfont.common.nodes import NodeOutlineLoss
+from flowvecfont.common.optim import (
+    preallocate_grad_buffers,
+    uses_compiled_grad_accumulation,
+)
 from flowvecfont.vae.data import TEST_SPLITS
 from flowvecfont.vae.model import VAE
 
@@ -108,6 +112,23 @@ class LitVAE(LightningModule):
             "types": types,
             "coords": coords,
         }
+
+    def on_train_start(self) -> None:
+        if uses_compiled_grad_accumulation(
+            compile_model=self.compile_model, trainer=self._trainer
+        ):
+            preallocate_grad_buffers(self.model)
+
+    def optimizer_zero_grad(
+        self,
+        epoch: int,  # noqa: ARG002
+        batch_idx: int,  # noqa: ARG002
+        optimizer: Optimizer,
+    ) -> None:
+        set_to_none = not uses_compiled_grad_accumulation(
+            compile_model=self.compile_model, trainer=self._trainer
+        )
+        optimizer.zero_grad(set_to_none=set_to_none)
 
     def on_train_batch_start(
         self,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any, Literal
 
+import torch
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 
@@ -89,6 +90,26 @@ def resolve_total_steps(trainer: Any, *, default: int = 100_000) -> int:  # noqa
     return default
 
 
+def uses_compiled_grad_accumulation(
+    *,
+    compile_model: bool,
+    trainer: Any,  # noqa: ANN401
+) -> bool:
+    """Return True when compiled training accumulates gradients across micro-batches."""
+    return (
+        compile_model
+        and trainer is not None
+        and int(getattr(trainer, "accumulate_grad_batches", 1)) > 1
+    )
+
+
+def preallocate_grad_buffers(model: nn.Module) -> None:
+    """Allocate stable zeroed ``.grad`` tensors outside CUDAGraph capture."""
+    for param in model.parameters():
+        if param.requires_grad and param.grad is None:
+            param.grad = torch.zeros_like(param)
+
+
 def build_lr_scheduler(
     optimizer: AdamW,
     *,
@@ -158,6 +179,8 @@ __all__ = [
     "build_flow_optimizer",
     "build_lr_scheduler",
     "configure_flow_optimizers",
+    "preallocate_grad_buffers",
     "resolve_total_steps",
+    "uses_compiled_grad_accumulation",
     "validate_optim_hparams",
 ]

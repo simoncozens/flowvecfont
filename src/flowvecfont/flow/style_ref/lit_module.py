@@ -9,6 +9,7 @@ from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
 from lightning.pytorch import LightningModule
 from lightning.pytorch.utilities.types import OptimizerLRScheduler
 from torch import Tensor
+from torch.optim import Optimizer
 
 from flowvecfont.common.alignment import (
     DEFAULT_ALIGN_HUBER_BETA,
@@ -23,7 +24,9 @@ from flowvecfont.common.evaluation import (
 )
 from flowvecfont.common.optim import (
     configure_flow_optimizers,
+    preallocate_grad_buffers,
     resolve_total_steps,
+    uses_compiled_grad_accumulation,
     validate_optim_hparams,
 )
 from flowvecfont.flow.style_ref.data import TEST_SPLITS, ReferenceBatch
@@ -137,6 +140,23 @@ class LitFlow(LightningModule):
             self.vae.encoder.compile(fullgraph=True, mode=compile_mode)
             self.vae.decoder.compile(fullgraph=True, mode=compile_mode)
             self.model.compile(fullgraph=True, mode=compile_mode)
+
+    def on_train_start(self) -> None:
+        if uses_compiled_grad_accumulation(
+            compile_model=self.compile_model, trainer=self._trainer
+        ):
+            preallocate_grad_buffers(self.model)
+
+    def optimizer_zero_grad(
+        self,
+        epoch: int,  # noqa: ARG002
+        batch_idx: int,  # noqa: ARG002
+        optimizer: Optimizer,
+    ) -> None:
+        set_to_none = not uses_compiled_grad_accumulation(
+            compile_model=self.compile_model, trainer=self._trainer
+        )
+        optimizer.zero_grad(set_to_none=set_to_none)
 
     def train(self, mode: bool = True) -> LitFlow:  # noqa: FBT001, FBT002
         super().train(mode)

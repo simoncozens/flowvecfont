@@ -21,7 +21,9 @@ from flowvecfont.common.nodes import outline_to_nodes
 from flowvecfont.common.optim import (
     build_flow_optimizer,
     build_lr_scheduler,
+    preallocate_grad_buffers,
     resolve_total_steps,
+    uses_compiled_grad_accumulation,
 )
 from flowvecfont.flow.cls.cli import (
     _FIT_RESUME_OVERRIDE_KEYS as CLS_RESUME_KEYS,
@@ -434,6 +436,78 @@ class TestClsNodeAndAlignment(unittest.TestCase):
         ):
             self.assertIn(key, CLS_RESUME_KEYS)
             self.assertIn(key, STR_RESUME_KEYS)
+
+    def test_compiled_grad_accumulation_buffers_and_zero_grad(self) -> None:
+        model = _tiny_cls_model(representation="node")
+        model.compile_model = True
+        model._trainer = cast(  # noqa: SLF001
+            "Any", types.SimpleNamespace(accumulate_grad_batches=2)
+        )
+        self.assertTrue(
+            uses_compiled_grad_accumulation(
+                compile_model=True, trainer=model._trainer  # noqa: SLF001
+            )
+        )
+        self.assertFalse(
+            uses_compiled_grad_accumulation(
+                compile_model=False, trainer=model._trainer  # noqa: SLF001
+            )
+        )
+        self.assertFalse(
+            uses_compiled_grad_accumulation(
+                compile_model=True,
+                trainer=types.SimpleNamespace(accumulate_grad_batches=1),
+            )
+        )
+
+        # Preallocates stable .grad buffers for trainable model params only
+        self.assertTrue(all(p.grad is None for p in model.model.parameters()))
+        model.on_train_start()
+        grad_ptrs = {
+            name: p.grad.data_ptr()
+            for name, p in model.model.named_parameters()
+            if p.requires_grad and p.grad is not None
+        }
+        self.assertEqual(
+            len(grad_ptrs),
+            sum(1 for p in model.model.parameters() if p.requires_grad),
+        )
+        self.assertTrue(all(p.grad is None for p in model.vae.parameters()))
+
+        # Calling optimizer_zero_grad preserves buffer identity (set_to_none=False)
+        opt = cast("AdamW", model.configure_optimizers())
+        for p in model.model.parameters():
+            if p.grad is not None:
+                p.grad.fill_(1.0)
+        model.optimizer_zero_grad(0, 0, opt)
+        for name, p in model.model.named_parameters():
+            if p.requires_grad:
+                self.assertIsNotNone(p.grad)
+                assert p.grad is not None  # noqa: S101
+                self.assertEqual(p.grad.data_ptr(), grad_ptrs[name])
+                self.assertEqual(float(p.grad.abs().sum().item()), 0.0)
+
+        # With accumulate_grad_batches=1, optimizer_zero_grad uses set_to_none=True
+        model._trainer = cast(  # noqa: SLF001
+            "Any", types.SimpleNamespace(accumulate_grad_batches=1)
+        )
+        model.optimizer_zero_grad(0, 0, opt)
+        self.assertTrue(all(p.grad is None for p in model.model.parameters()))
+
+        # preallocate_grad_buffers is idempotent
+        preallocate_grad_buffers(model.model)
+        first_ptrs = [
+            p.grad.data_ptr()
+            for p in model.model.parameters()
+            if p.grad is not None
+        ]
+        preallocate_grad_buffers(model.model)
+        second_ptrs = [
+            p.grad.data_ptr()
+            for p in model.model.parameters()
+            if p.grad is not None
+        ]
+        self.assertEqual(first_ptrs, second_ptrs)
 
 
 if __name__ == "__main__":
