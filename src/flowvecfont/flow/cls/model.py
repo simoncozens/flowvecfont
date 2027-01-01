@@ -1,4 +1,6 @@
-from typing import cast
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, cast
 
 import torch
 from diffusers.models.attention import BasicTransformerBlock
@@ -9,6 +11,9 @@ from diffusers.models.embeddings import (
 )
 from diffusers.models.normalization import AdaLayerNormContinuous, AdaLayerNormZero
 from torch import Tensor, nn
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 class _AdaLayerNormZeroAdapter(AdaLayerNormZero):
@@ -22,6 +27,73 @@ class _AdaLayerNormZeroAdapter(AdaLayerNormZero):
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         del class_labels, hidden_dtype
         return super().forward(x, emb=timestep if emb is None else emb)
+
+
+class MetricEmbedding(nn.Module):
+    """Embed z-scored continuous fontquant metrics and their validity mask."""
+
+    metric_mean: Tensor
+    metric_std: Tensor
+
+    def __init__(
+        self,
+        num_metrics: int,
+        d_model: int,
+        *,
+        metric_means: Sequence[float] | None = None,
+        metric_stds: Sequence[float] | None = None,
+        clamp_std: float = 5.0,
+    ) -> None:
+        super().__init__()
+        if num_metrics <= 0:
+            msg = f"num_metrics must be positive, got {num_metrics}"
+            raise ValueError(msg)
+        self.num_metrics = num_metrics
+        self.clamp_std = clamp_std
+
+        means = (
+            torch.tensor(list(metric_means), dtype=torch.float32)
+            if metric_means is not None and len(metric_means) > 0
+            else torch.zeros(num_metrics, dtype=torch.float32)
+        )
+        stds = (
+            torch.tensor(list(metric_stds), dtype=torch.float32)
+            if metric_stds is not None and len(metric_stds) > 0
+            else torch.ones(num_metrics, dtype=torch.float32)
+        )
+        if means.shape != (num_metrics,) or stds.shape != (num_metrics,):
+            msg = (
+                f"Expected metric_means/stds of length {num_metrics}, "
+                f"got {tuple(means.shape)} and {tuple(stds.shape)}"
+            )
+            raise ValueError(msg)
+        stds = stds.clamp_min(1e-6)
+        self.register_buffer("metric_mean", means)
+        self.register_buffer("metric_std", stds)
+
+        self.linear_1 = nn.Linear(2 * num_metrics, d_model)
+        self.act = nn.SiLU()
+        self.linear_2 = nn.Linear(d_model, d_model)
+
+    def forward(  # ty: ignore[invalid-mutable-override]
+        self,
+        metrics: Tensor,
+        metrics_mask: Tensor | None = None,
+        *,
+        dtype: torch.dtype,
+    ) -> Tensor:
+        norm = ((metrics.float() - self.metric_mean) / self.metric_std).clamp(
+            -self.clamp_std, self.clamp_std
+        )
+        if metrics_mask is None:
+            valid = torch.isfinite(norm)
+        else:
+            valid = metrics_mask.to(device=norm.device, dtype=torch.bool) & (
+                torch.isfinite(norm)
+            )
+        norm = torch.where(valid, norm, torch.zeros_like(norm))
+        features = torch.cat([norm, valid.to(norm.dtype)], dim=-1).to(dtype=dtype)
+        return self.linear_2(self.act(self.linear_1(features)))
 
 
 class Flow(nn.Module):
@@ -39,14 +111,21 @@ class Flow(nn.Module):
         dim_feedforward: int,
         num_layers: int,
         dropout: float = 0.0,
+        num_metrics: int = 0,
+        metric_means: Sequence[float] | None = None,
+        metric_stds: Sequence[float] | None = None,
     ) -> None:
         super().__init__()
         if d_model % nhead != 0:
             msg = f"d_model ({d_model}) must be divisible by nhead ({nhead})"
             raise ValueError(msg)
+        if num_metrics < 0:
+            msg = f"num_metrics must be non-negative, got {num_metrics}"
+            raise ValueError(msg)
         self.num_latent_tokens = num_latent_tokens
         self.num_fonts = num_fonts
         self.num_characters = num_characters
+        self.num_metrics = num_metrics
 
         self.time_projection = Timesteps(
             num_channels=256, flip_sin_to_cos=True, downscale_freq_shift=0
@@ -55,6 +134,16 @@ class Flow(nn.Module):
         self.latent_embedding = nn.Linear(latent_dim, d_model)
         self.font_embedding = nn.Embedding(num_fonts + 1, d_model)
         self.character_embedding = nn.Embedding(num_characters + 1, d_model)
+        self.metric_embedding: MetricEmbedding | None = (
+            MetricEmbedding(
+                num_metrics,
+                d_model,
+                metric_means=metric_means,
+                metric_stds=metric_stds,
+            )
+            if num_metrics > 0
+            else None
+        )
 
         position_embedding = get_1d_sincos_pos_embed_from_grid(
             d_model,
@@ -99,6 +188,9 @@ class Flow(nn.Module):
         nn.init.normal_(self.character_embedding.weight, std=0.02)
         nn.init.normal_(self.time_embedding.linear_1.weight, std=0.02)
         nn.init.normal_(self.time_embedding.linear_2.weight, std=0.02)
+        if self.metric_embedding is not None:
+            nn.init.normal_(self.metric_embedding.linear_1.weight, std=0.02)
+            nn.init.normal_(self.metric_embedding.linear_2.weight, std=0.02)
 
         for block in self.blocks:
             norm = cast("_AdaLayerNormZeroAdapter", block.norm1)
@@ -111,7 +203,13 @@ class Flow(nn.Module):
         nn.init.zeros_(self.projection.bias)
 
     def forward(  # ty: ignore[invalid-mutable-override]
-        self, sample: Tensor, timestep: Tensor, font_ids: Tensor, char_ids: Tensor
+        self,
+        sample: Tensor,
+        timestep: Tensor,
+        font_ids: Tensor,
+        char_ids: Tensor,
+        metrics: Tensor | None = None,
+        metrics_mask: Tensor | None = None,
     ) -> Tensor:
         if timestep.ndim == 0:
             timestep = timestep.expand(sample.size(0))
@@ -122,6 +220,21 @@ class Flow(nn.Module):
             + self.font_embedding(font_ids)
             + self.character_embedding(char_ids)
         )
+        if self.metric_embedding is not None:
+            if metrics is None:
+                metrics = torch.zeros(
+                    (sample.size(0), self.num_metrics),
+                    device=sample.device,
+                    dtype=torch.float32,
+                )
+                metrics_mask = torch.zeros(
+                    (sample.size(0), self.num_metrics),
+                    device=sample.device,
+                    dtype=torch.bool,
+                )
+            condition = condition + self.metric_embedding(
+                metrics, metrics_mask, dtype=condition.dtype
+            )
 
         tokens = self.latent_embedding(sample)
         tokens = tokens + self.position_embedding.to(tokens.dtype)

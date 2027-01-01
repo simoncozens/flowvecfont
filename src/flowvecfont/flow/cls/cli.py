@@ -31,13 +31,33 @@ _FIT_RESUME_OVERRIDE_KEYS = (
 class FlowCLI(LightningCLI):
     def add_arguments_to_parser(self, parser: LightningArgumentParser) -> None:
         parser.link_arguments(
-            "data.num_fonts",
+            "data.num_condition_ids",
             "model.num_fonts",
             apply_on="instantiate",
         )
         parser.link_arguments(
             "data.num_characters",
             "model.num_characters",
+            apply_on="instantiate",
+        )
+        parser.link_arguments(
+            "data.num_metrics",
+            "model.num_metrics",
+            apply_on="instantiate",
+        )
+        parser.link_arguments(
+            "data.metric_names",
+            "model.metric_names",
+            apply_on="instantiate",
+        )
+        parser.link_arguments(
+            "data.metric_means",
+            "model.metric_means",
+            apply_on="instantiate",
+        )
+        parser.link_arguments(
+            "data.metric_stds",
+            "model.metric_stds",
             apply_on="instantiate",
         )
 

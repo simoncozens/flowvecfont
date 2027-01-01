@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from typing import Any, cast
@@ -9,6 +10,7 @@ from typing import Any, cast
 import fontquant
 import numpy as np
 import torch
+import yaml
 from torchfont import FontRef
 from torchfont.datasets import CodepointDataset
 
@@ -28,6 +30,8 @@ from flowvecfont.flow.cls.data import (
     FamilyMetricsSample,
     GoogleFontsDataModule,
 )
+from flowvecfont.flow.cls.lit_module import LitFlow as ClsLitFlow
+from flowvecfont.flow.cls.model import MetricEmbedding
 
 GF_ROOT = Path(__file__).resolve().parents[1] / "third_party" / "google" / "fonts"
 HAS_GF = (GF_ROOT / "ofl" / "roboto" / "Roboto[wdth,wght].ttf").is_file()
@@ -447,6 +451,176 @@ class TestFontQuantData(unittest.TestCase):
             self.assertTrue(bool((uncond_batch[3] == -1).all()))
             self.assertFalse(bool(uncond_batch[5].any()))
             self.assertEqual(float(uncond_batch[4].abs().sum().item()), 0.0)
+
+    def test_metric_embedding_masking_and_legacy_flow(self) -> None:
+        emb = MetricEmbedding(
+            2, 32, metric_means=[0.25, 0.55], metric_stds=[0.08, 0.10]
+        )
+        # Masked entries must ignore arbitrary/non-finite underlying values
+        m1 = torch.tensor([[0.25, 0.55], [100.0, float("nan")]], dtype=torch.float32)
+        m2 = torch.tensor([[0.25, 0.55], [-99.0, 42.0]], dtype=torch.float32)
+        mask = torch.tensor([[True, True], [False, False]], dtype=torch.bool)
+        out1 = emb(m1, mask, dtype=torch.float32)
+        out2 = emb(m2, mask, dtype=torch.float32)
+        self.assertTrue(torch.allclose(out1, out2))
+        self.assertFalse(torch.allclose(out1[0], out1[1]))
+
+        vae_cfg: dict[str, object] = {
+            "d_model": 32,
+            "nhead": 2,
+            "dim_feedforward": 64,
+            "num_layers": 2,
+            "max_len": 16,
+            "num_latent_tokens": 4,
+            "latent_dim": 8,
+            "representation": "node",
+        }
+        # Legacy num_metrics=0 has no metric_embedding
+        legacy = ClsLitFlow(
+            vae_checkpoint=vae_cfg,
+            d_model=32,
+            nhead=2,
+            dim_feedforward=64,
+            num_layers=2,
+            num_fonts=5,
+            num_characters=7,
+            compile_model=False,
+        )
+        self.assertIsNone(legacy.model.metric_embedding)
+
+    def test_litflow_family_metrics_train_val_and_cfg(self) -> None:
+        vae_cfg: dict[str, object] = {
+            "d_model": 32,
+            "nhead": 2,
+            "dim_feedforward": 64,
+            "num_layers": 2,
+            "max_len": 16,
+            "num_latent_tokens": 4,
+            "latent_dim": 8,
+            "representation": "node",
+        }
+        model = ClsLitFlow(
+            vae_checkpoint=vae_cfg,
+            d_model=32,
+            nhead=2,
+            dim_feedforward=64,
+            num_layers=2,
+            num_fonts=4,
+            num_characters=7,
+            num_metrics=2,
+            metric_names=["appearance/weight", "appearance/width"],
+            metric_means=[0.25, 0.55],
+            metric_stds=[0.08, 0.10],
+            compile_model=False,
+            align_loss_weight=0.5,
+            align_min_t=0.0,
+        )
+        self.assertIsNotNone(model.model.metric_embedding)
+
+        # Build a 9-tuple FamilyMetricsClsBatch with normal, family-dropped, and uncond
+        bsz, seq_len = 3, 16
+        types_b = torch.zeros((bsz, seq_len), dtype=torch.long)
+        types_b[:, 0] = 1
+        types_b[:, 1] = 1
+        types_b[:, 2] = 1
+        types_b[:, 3] = 5
+        types_b[:, 4] = 6
+        coords_b = torch.zeros((bsz, seq_len, 6), dtype=torch.float32)
+        coords_b[:, 1, 0] = 0.5
+        coords_b[:, 2, 0] = 0.5
+        coords_b[:, 2, 1] = 0.6
+        family_ids = torch.tensor([1, -1, -1], dtype=torch.long)
+        char_ids = torch.tensor([2, 3, -1], dtype=torch.long)
+        metrics_b = torch.tensor(
+            [[0.30, 0.55], [0.18, 0.50], [0.0, 0.0]], dtype=torch.float32
+        )
+        mask_b = torch.tensor(
+            [[True, True], [True, True], [False, False]], dtype=torch.bool
+        )
+        xg = torch.zeros((bsz, seq_len), dtype=torch.long)
+        xg[0, 1:3] = 1
+        yg = torch.zeros((bsz, seq_len), dtype=torch.long)
+        tan = torch.zeros(bsz, dtype=torch.float32)
+        batch = (
+            types_b,
+            coords_b,
+            family_ids,
+            char_ids,
+            metrics_b,
+            mask_b,
+            xg,
+            yg,
+            tan,
+        )
+
+        # DiT uses AdaLN-Zero + zero-init projection, so step 0 has zero grad
+        # into condition embeddings; break symmetry to verify metric grad flow.
+        with torch.no_grad():
+            model.model.projection.weight.fill_(0.1)
+            model.model.norm_out.linear.weight.fill_(0.05)
+            for block in model.model.blocks:
+                cast("Any", block).norm1.linear.weight.fill_(0.05)
+
+        loss = model.training_step(batch, 0)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        assert model.model.metric_embedding is not None  # noqa: S101
+        self.assertTrue(
+            any(
+                p.grad is not None and p.grad.abs().sum() > 0
+                for p in model.model.metric_embedding.parameters()
+            )
+        )
+        self.assertTrue(all(p.grad is None for p in model.vae.parameters()))
+
+        # Sampling with different metrics produces different latents under CFG
+        model.eval()
+        with torch.no_grad():
+            val_out = model.validation_step(batch, 0)
+        self.assertIsNotNone(val_out)
+
+        fids = torch.tensor([1, 1], dtype=torch.long)
+        cids = torch.tensor([2, 2], dtype=torch.long)
+        g1 = torch.Generator().manual_seed(7)
+        g2 = torch.Generator().manual_seed(7)
+        z_light = model.sample_latents(
+            fids,
+            cids,
+            metrics=torch.tensor([[0.10, 0.50], [0.10, 0.50]]),
+            num_inference_steps=4,
+            guidance_scale=3.0,
+            generator=g1,
+        )
+        z_bold = model.sample_latents(
+            fids,
+            cids,
+            metrics=torch.tensor([[0.45, 0.50], [0.45, 0.50]]),
+            num_inference_steps=4,
+            guidance_scale=3.0,
+            generator=g2,
+        )
+        self.assertFalse(torch.allclose(z_light, z_bold))
+
+        # Metric count mismatch guard
+        fake_trainer = types.SimpleNamespace(
+            datamodule=types.SimpleNamespace(representation="node", num_metrics=1)
+        )
+        model._trainer = cast("Any", fake_trainer)  # noqa: SLF001
+        with self.assertRaises(ValueError):
+            model.on_fit_start()
+
+    def test_family_large_config_valid(self) -> None:
+        cfg_path = (
+            Path(__file__).resolve().parents[1]
+            / "configs"
+            / "cls_node_lgc_large_family.yaml"
+        )
+        cfg = yaml.safe_load(cfg_path.read_text())
+        self.assertEqual(cfg["data"]["conditioning_mode"], "family_metrics")
+        self.assertEqual(cfg["data"]["sample_axes"], ["wght"])
+        self.assertEqual(cfg["data"]["metric_names"], ["appearance/weight"])
+        self.assertGreater(cfg["data"]["family_drop_prob"], 0.0)
+        self.assertEqual(cfg["model"]["compile_mode"], "max-autotune-no-cudagraphs")
 
 
 if __name__ == "__main__":

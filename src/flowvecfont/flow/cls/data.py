@@ -466,8 +466,8 @@ class GoogleFontsDataModule(LightningDataModule):
             if conditioning_mode == "family_metrics"
             else ()
         )
-        self.metric_names = (
-            tuple(metric_names) if conditioning_mode == "family_metrics" else ()
+        self.metric_names: list[str] = (
+            list(metric_names) if conditioning_mode == "family_metrics" else []
         )
         self.num_metrics = len(self.metric_names)
 
@@ -550,6 +550,17 @@ class GoogleFontsDataModule(LightningDataModule):
         if self.family_mapping is not None:
             self.num_families = self.family_mapping.num_families
             self.family_classes = list(self.family_mapping.family_classes)
+            stats = (
+                self.fontquant_cache.compute_metric_stats(self.metric_names)
+                if self.fontquant_cache is not None
+                else {}
+            )
+            self.metric_means: list[float] = [
+                stats.get(name, (0.0, 1.0))[0] for name in self.metric_names
+            ]
+            self.metric_stds: list[float] = [
+                stats.get(name, (0.0, 1.0))[1] for name in self.metric_names
+            ]
             splits = split_indices_by_family(
                 train_full,
                 self.family_mapping,
@@ -562,6 +573,8 @@ class GoogleFontsDataModule(LightningDataModule):
         else:
             self.num_families = self.num_fonts
             self.family_classes = [ref.path for ref in self.font_classes]
+            self.metric_means = []
+            self.metric_stds = []
             splits = split_indices(
                 train_full,
                 font_test_split=font_test_split,
@@ -570,6 +583,7 @@ class GoogleFontsDataModule(LightningDataModule):
                 test_split=test_split,
                 seed=seed,
             )
+        self.num_condition_ids = self.num_families
 
         self.train_dataset = Subset(train_full, splits["train"].tolist())
         self.val_dataset = Subset(eval_full, splits["val"].tolist())
@@ -585,10 +599,12 @@ class GoogleFontsDataModule(LightningDataModule):
                 "test_len": {
                     name: len(dataset) for name, dataset in self.test_datasets.items()
                 },
-                "num_fonts": self.num_fonts,
+                "num_fonts": self.num_condition_ids,
+                "num_font_files": self.num_fonts,
                 "num_families": self.num_families,
                 "num_characters": self.num_characters,
                 "num_metrics": self.num_metrics,
+                "metric_names": self.metric_names,
             }
         )
 
