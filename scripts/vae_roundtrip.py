@@ -16,7 +16,8 @@ from torchfont.transforms.functional import render_bitmap
 
 from flowvecfont.common.alignment import measure_alignment_gap
 from flowvecfont.common.data import PATTERNS
-from flowvecfont.common.evaluation import _outlines
+from flowvecfont.common.evaluation import outlines_from_tensors
+from flowvecfont.common.nodes import NodeType, Representation, outline_to_nodes
 from flowvecfont.common.visualization import _outline_path
 from flowvecfont.generate import (
     compute_chamfer,
@@ -45,13 +46,30 @@ DEFAULT_FONTS = TEST_FONTS
 DEFAULT_CHARS = ("H", "E", "m", "s")
 
 
-def _pad_outline(outline: Outline, max_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _pad_outline(
+    outline: Outline,
+    max_len: int,
+    *,
+    representation: Representation = "svg",
+    smooth_tol_deg: float = 1.5,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    if representation == "node":
+        nodes = outline_to_nodes(
+            outline, smooth_tol_deg=smooth_tol_deg, max_len=max_len
+        )
+        types = torch.full((1, max_len), NodeType.PAD.value, dtype=torch.long)
+        coords = torch.zeros((1, max_len, 6), dtype=torch.float32)
+        end = min(nodes.num_elements, max_len)
+        types[0, :end] = nodes.types[:end]
+        coords[0, :end] = nodes.coords[:end]
+        return types, coords, end
+
     types = torch.full((1, max_len), ElementType.PAD.value, dtype=torch.long)
     coords = torch.zeros((1, max_len, 6), dtype=torch.float32)
     end = min(outline.num_elements, max_len)
     types[0, :end] = outline.types[:end]
     coords[0, :end] = outline.coords[:end]
-    return types, coords
+    return types, coords, end
 
 
 def _bitmap_l1(pred: Outline, target: Outline, size: int = 128) -> float | None:
@@ -203,6 +221,9 @@ def run_roundtrip(
         vae_checkpoint, map_location="cpu", compile_model=False
     )
     vae = lit_vae.model.eval().to(device)
+    rep: Representation = vae.representation
+    pad_id = NodeType.PAD.value if rep == "node" else ElementType.PAD.value
+    end_id = NodeType.END.value if rep == "node" else ElementType.END.value
 
     dataset = CodepointDataset(
         root=str(fonts_root), max_length=max_len, patterns=PATTERNS
@@ -219,7 +240,7 @@ def run_roundtrip(
         rel_to_fidx[rel] = fidx
 
     char_to_cidx = {ch: idx for idx, ch in enumerate(character_classes)}
-    eval_transform = get_vae_transform("eval", max_len)
+    eval_transform = get_vae_transform("eval", max_len, representation=rep)
     raw_transform = T.Compose(
         [T.LoadGlyph(location="default"), T.QuadToCubic(merge_curves=True)]
     )
@@ -254,12 +275,23 @@ def run_roundtrip(
             gt_sample = cast("CodepointData[Outline]", eval_transform(dataset[ds_idx]))
             gt_outline = gt_sample.data
 
-            types, coords = _pad_outline(gt_outline, max_len)
+            types, coords, gt_tok_len = _pad_outline(
+                gt_outline, max_len, representation=rep
+            )
             with torch.inference_mode():
                 logits, pred_coords, mu, logvar = vae(
                     types.to(device), coords.to(device)
                 )
-            pred_outline = _outlines(logits.argmax(-1), pred_coords)[0]
+            pred_types = logits.argmax(-1)[0].cpu()
+            pred_outline = outlines_from_tensors(
+                logits.argmax(-1), pred_coords, representation=rep
+            )[0]
+            pred_ends = (pred_types == end_id).nonzero().flatten()
+            pred_tok_len = (
+                int(pred_ends[0]) + 1
+                if pred_ends.numel()
+                else int((pred_types != pad_id).sum().item())
+            )
 
             # Metrics
             cd = compute_chamfer(pred_outline, gt_outline)
@@ -267,10 +299,11 @@ def run_roundtrip(
             align_gap = measure_alignment_gap(
                 gt_outline, pred_outline, slant_deg=gt_sample.slant
             )
-            pred_types = logits.argmax(-1)[0].cpu()
             gt_types_pad = types[0]
-            non_pad = gt_types_pad != ElementType.PAD.value
-            type_acc = float((pred_types[non_pad] == gt_types_pad[non_pad]).float().mean())
+            non_pad = gt_types_pad != pad_id
+            type_acc = float(
+                (pred_types[non_pad] == gt_types_pad[non_pad]).float().mean()
+            )
             posterior_std = float(torch.exp(0.5 * logvar).mean().item())
 
             def _fmt_units(em_val: float | None, scale: float) -> str:
@@ -313,8 +346,8 @@ def run_roundtrip(
                     "gt_outline": gt_outline,
                     "pred_outline": pred_outline,
                     "chamfer_distance": cd,
-                    "gt_len": gt_outline.num_elements,
-                    "pred_len": pred_outline.num_elements,
+                    "gt_len": gt_tok_len,
+                    "pred_len": pred_tok_len,
                     "align_gap": align_gap,
                     "upem": upem,
                 }
@@ -326,8 +359,8 @@ def run_roundtrip(
                     "codepoint": f"U+{cp:04X}",
                     "upem": upem,
                     "raw_len": raw_sample.data.num_elements,
-                    "gt_len": gt_outline.num_elements,
-                    "pred_len": pred_outline.num_elements,
+                    "gt_len": gt_tok_len,
+                    "pred_len": pred_tok_len,
                     "gt_contours": gt_stats.num_contours,
                     "pred_contours": stats.num_contours,
                     "type_acc": f"{type_acc:.4f}",
@@ -440,13 +473,19 @@ def main() -> None:
         type=Path,
         default=Path("outputs/vae-roundtrip"),
     )
+    parser.add_argument(
+        "--chars",
+        nargs="+",
+        default=list(DEFAULT_CHARS),
+        help="Characters to evaluate in round-trip",
+    )
     args = parser.parse_args()
     run_roundtrip(
         vae_checkpoint=args.vae_checkpoint,
         fonts_root=args.fonts_root,
         output_dir=args.output_dir,
         font_rel_paths=DEFAULT_FONTS,
-        chars=DEFAULT_CHARS,
+        chars=args.chars,
     )
 
 
